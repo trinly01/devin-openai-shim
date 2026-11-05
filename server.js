@@ -93,6 +93,10 @@ const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS ?? 30 * 60 * 1000);
 // the shim a plain assistant: neutral cwd (not the repo) + "ask" mode.
 const ACP_CWD = process.env.ACP_CWD ?? path.join(os.tmpdir(), "devin-shim-workspace");
 const ACP_MODE = process.env.ACP_MODE ?? "smart"; // "ask" = Q&A only (no tools)
+// Persona used when the client declares its own function tools (OpenClaw,
+// Directus AI, etc.). Those clients execute calls themselves, so the agent's
+// built-in tools only cause narration/failed attempts — "ask" strips them.
+const ACP_TOOLS_MODE = process.env.ACP_TOOLS_MODE ?? "ask";
 
 const MODEL = { id: DEVIN_MODEL, object: "model", created: 0, owned_by: "cognition" };
 
@@ -249,8 +253,9 @@ function toolsPreamble(tools, toolChoice) {
   return [
     `You ${mode} call a function. Available functions:`,
     specs,
-    `If you call a function, respond with ONLY this JSON object and nothing else:`,
+    `To call a function, respond with ONLY this JSON object and nothing else:`,
     `{"tool_call": {"name": "<function_name>", "arguments": <json object>}}`,
+    `Do not narrate or explain a plan first, and do not attempt to perform the action yourself — the calling application executes it when you emit the JSON.`,
     `If you do not call a function, respond normally.`,
     ``,
   ].join("\n");
@@ -425,15 +430,15 @@ class AcpClient {
     });
   }
 
-  async newSession() {
+  async newSession(mode = ACP_MODE) {
     await this.ensureStarted();
     try {
       const res = await this.request("session/new", { cwd: ACP_CWD, mcpServers: [] });
       // ACP mode selects the agent's built-in persona. "ask" is the plain
       // Q&A mode — without it the coding persona greets with "what would you
       // like to work on in <cwd>".
-      if (ACP_MODE) {
-        await this.request("session/set_mode", { sessionId: res.sessionId, modeId: ACP_MODE }).catch(() => {});
+      if (mode) {
+        await this.request("session/set_mode", { sessionId: res.sessionId, modeId: mode }).catch(() => {});
       }
       return res.sessionId;
     } catch (e) {
@@ -540,13 +545,13 @@ setInterval(() => {
   for (const [k, s] of sessions) if (s.touched < cutoff) sessions.delete(k);
 }, 60_000).unref();
 
-async function acpChat(model, convKey, messages, onChunk) {
-  const s = getSession(`${model}\n${convKey}`);
+async function acpChat(model, convKey, messages, onChunk, mode = ACP_MODE) {
+  const s = getSession(`${model}\n${mode}\n${convKey}`);
   const client = acpFor(model);
   // Serialize prompts per conversation.
   const prev = s.busy ?? Promise.resolve();
   const job = prev.catch(() => {}).then(async () => {
-    if (!s.sessionId) s.sessionId = await client.newSession();
+    if (!s.sessionId) s.sessionId = await client.newSession(mode);
     // ACP sessions keep context — send only the new user turn if the session
     // already has history, else the flattened transcript.
     const blocks = s.hasHistory ? (await lastUserBlocks(messages) ?? await messagesToBlocks(messages)) : await messagesToBlocks(messages);
@@ -564,7 +569,7 @@ async function acpChat(model, convKey, messages, onChunk) {
       // login window and fail fast instead of a pointless replay.
       if (isAuthError(e)) throw new Error(authRemedy(e));
       // Session may have died with a restarted acp process — recreate once.
-      s.sessionId = await client.newSession();
+      s.sessionId = await client.newSession(mode);
       s.hasHistory = false;
       acc = ""; thought = "";
       const r = await client.prompt(s.sessionId, await messagesToBlocks(messages), cb);
@@ -700,9 +705,25 @@ async function generateOne(body, onChunk, convKeyOverride) {
     const js = body.response_format.json_schema ?? {};
     msgs.unshift({ role: "system", content: `Respond with a single JSON object that validates against this JSON Schema. No prose, no markdown fences.\nSchema: ${JSON.stringify(js.schema ?? js)}` });
   }
+  // Client-declared tools mean the client executes calls itself — switch the
+  // session to the toolless persona so the agent emits tool_call JSON instead
+  // of narrating and attempting the action with its own tools.
+  const wantsClientTools = body.tools?.length && body.tool_choice !== "none";
+  const mode = wantsClientTools ? ACP_TOOLS_MODE : ACP_MODE;
   const r = TRANSPORT === "acp"
-    ? await acpChat(model, convKey, msgs, onChunk)
+    ? await acpChat(model, convKey, msgs, onChunk, mode)
     : await runDevinPrint(flattenMessages(msgs), model).then((text) => ({ text, usage: null }));
+  // Even in the toolless persona the model may still narrate instead of
+  // emitting the JSON — one corrective turn usually recovers the call.
+  if (TRANSPORT === "acp" && wantsClientTools && !parseToolCall(r.text, body.tools)) {
+    const retry = await acpChat(model, convKey, [...msgs, { role: "assistant", content: r.text }, {
+      role: "user",
+      content: `You did not emit a tool_call. If you intend to perform an action, respond now with ONLY the JSON object {"tool_call": {"name": "<function_name>", "arguments": <json object>}} and nothing else. If no action is needed, say so in one short sentence.`,
+    }], null, mode).catch(() => null);
+    if (retry && parseToolCall(retry.text, body.tools)) {
+      return { ...retry, model, thought: `${r.thought ?? ""}${retry.thought ?? ""}` };
+    }
+  }
   return { ...r, model, thought: r.thought ?? "" };
 }
 

@@ -54,8 +54,15 @@ need exec).
   machine stays read-only in both profiles — do not weaken either layer.
 - `ACP_MODE` default is `smart` (tools available). `ask` mode exposes NO
   tools — remote actions are impossible in it.
+- `ACP_TOOLS_MODE` (default `ask`) applies to sessions whose request declares
+  client-side function tools (OpenClaw, Directus AI, agent frameworks): those
+  clients execute calls themselves, so the agent's own tools would only cause
+  narration and failed attempts. Session key includes the mode — a
+  conversation mixing tool and no-tool requests gets two parallel sessions.
 - Emulations to know before debugging: `tools` are prompt-injected and parsed
-  from a `{"tool_call":{...}}` reply; `stop`/`max_tokens` truncate post-hoc;
+  from a `{"tool_call":{...}}` reply; when tools are declared but no call is
+  emitted, `generateOne` sends ONE corrective turn in the same session;
+  `stop`/`max_tokens` truncate post-hoc;
   `usage` is **real** on `acp` — `session/prompt` returns
   `inputTokens`/`outputTokens`/`totalTokens`/`cachedReadTokens` (surfaced
   incl. `prompt_tokens_details.cached_tokens`); `print` falls back to

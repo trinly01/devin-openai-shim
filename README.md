@@ -204,6 +204,7 @@ and `/v1/images/serve/*` (unguessable IDs for generated images).
 | `DEVIN_BIN` | per-OS default | Override devin binary location |
 | `EMBEDDINGS_UPSTREAM` / `EMBEDDINGS_KEY` | unset | Point `/v1/embeddings` at any OpenAI-compatible endpoint (e.g. Ollama `http://127.0.0.1:11434/v1`) |
 | `ACP_MODE` | `smart` | Agent persona. `smart` exposes tools incl. MCP; `ask` = Q&A-only (no tools); `accept-edits`/`plan`/`bypass` = coding modes |
+| `ACP_TOOLS_MODE` | `ask` | Persona for requests that declare client-side function tools (OpenClaw, Directus AI, agent frameworks). Those clients execute the calls themselves — `ask` strips the agent's own tools so it emits `tool_calls` instead of narrating and attempting the action itself. `smart` keeps them |
 | `ACP_CWD` | `%TEMP%/devin-shim-workspace` | Workspace root given to sessions. Neutral default so the agent doesn't greet "in &lt;repo&gt;" |
 | `SHIM_CONFIG` | `safe` | Permission profile: `safe` = local read-only + remote tools allowed (MCP, web_search, fetch/browse); `readonly` = denies those too |
 | `DEVIN_AUTO_LOGIN` | `1` | On `Not logged in`, pop a console window running `devin auth login` (Windows only; debounced 60 s). `0` = plain errors |
