@@ -13,9 +13,25 @@ Devin CLI running respond-only on SWE-2.
 
 `/v1/responses` supports `instructions`, string/item-array `input`,
 function tools, `previous_response_id` → resumes the same agent session
-(real multi-turn), `stream` with the standard Responses event sequence,
-`store`/`metadata` passthrough. Legacy `functions`/`function_call` params
-normalize to `tools`/`tool_choice` in both endpoints.
+(real multi-turn), `stream` with the standard Responses event sequence
+(incl. `reasoning_summary_*` events), `store`/`metadata` passthrough,
+`text.format` json_object + **json_schema**, `background:true` (queued →
+async → poll `GET /v1/responses/:id`), `GET`/`DELETE /v1/responses/:id`
+retrieval. Legacy `functions`/`function_call` params normalize to
+`tools`/`tool_choice` in both endpoints.
+
+**Reasoning**: ACP emits `agent_thought_chunk` (verified on swe-2-flash) —
+mapped to `delta.reasoning_content` / `message.reasoning_content` in chat
+and proper `reasoning` output items (`summary_text`) in responses, streamed
+and non-stream. `print` transport has no thoughts → field absent.
+
+**Built-in tools** (`/v1/responses` `tools` entries): `image_generation` →
+real callable via the SVG pipeline → `image_generation_call` item (result
+is base64 SVG, not raster); `web_search`/`web_search_preview` → hint to use
+the agent's native web tools; `file_search`/`code_interpreter`/
+`local_shell`/`computer_use`/`mcp` → accepted but dropped (no honest backend
+equivalent under read-only policy — `code_interpreter`/`local_shell` would
+need exec).
 
 ## How it works
 
@@ -43,7 +59,9 @@ normalize to `tools`/`tool_choice` in both endpoints.
   `usage` is **real** on `acp` — `session/prompt` returns
   `inputTokens`/`outputTokens`/`totalTokens`/`cachedReadTokens` (surfaced
   incl. `prompt_tokens_details.cached_tokens`); `print` falls back to
-  estimates flagged `estimated: true`. Sampling params are no-ops.
+  estimates flagged `estimated: true`. `response_format: json_schema` is
+  prompt-injected (best-effort, no guaranteed validation/repair loop).
+  Sampling params are no-ops.
 - Request `model` is validated against the account catalog (`devin models
   list`, cached): any `model_uid` is servable — the first request for a
   model lazily spawns a dedicated `devin acp --model <id>` process (the CLI

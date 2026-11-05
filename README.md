@@ -75,6 +75,7 @@ without it.
 |--------|------|-------|
 | POST | `/v1/chat/completions` | Full request surface; see compat matrix |
 | POST | `/v1/responses` | Responses API subset; see below |
+| GET/DELETE | `/v1/responses/:id` | Retrieve/delete a stored response (needed for `background:true`) |
 | GET  | `/v1/models` · `/v1/models/:id` | Full account catalog, OpenAI shape |
 | GET  | `/v1/catalog` | **Public (no auth)** — free models only without a key; a valid Bearer key reveals paid tiers too |
 | GET  | `/health` | Transport, queue, live session count |
@@ -108,14 +109,31 @@ items: `message`, `function_call`, `function_call_output`), `tools` /
 `{type:"function", name, ...}` entries are normalized), `max_output_tokens`
 → output cap, `previous_response_id` → resumes the prior turn's agent
 session (real multi-turn on the `acp` transport), `stream`, `store`,
-`metadata`, `text.format: json_object|json_schema`, `user` /
+`metadata`, `text.format: json_object|json_schema` (schema is injected into
+the prompt — best-effort, no guaranteed repair loop), `background:true`
+(returns `queued`, generates async, poll `GET /v1/responses/:id`), `user` /
 `x-session-id`.
 
+**Reasoning**: the agent's thought stream (`agent_thought_chunk` over ACP)
+surfaces as `reasoning_content` deltas/fields in chat completions and as a
+`reasoning` output item (`summary_text`) in responses — streamed via the
+standard `response.reasoning_summary_*` events and included in
+non-streaming `output`.
+
+**Built-in tools** in `tools`: `image_generation` is a real callable — the
+model emits the emulated tool call, the shim runs the SVG pipeline, and the
+output item is a proper `image_generation_call` (`result` = base64 SVG).
+`web_search`/`web_search_preview` map to the agent's native web tools.
+`file_search`, `code_interpreter`, `local_shell`, `computer_use`, `mcp` are
+accepted but dropped — no honest backend equivalent under the read-only
+policy (`code_interpreter`/`local_shell` would need `exec`).
+
 Streaming emits the standard event sequence: `response.created` →
-`response.in_progress` → `output_item.added` → `content_part.added` →
-`output_text.delta`×N → `output_text.done` → `content_part.done` →
-`output_item.done` → `response.completed` (no `[DONE]` sentinel, matching
-the Responses spec). Function calls emit
+`response.in_progress` → `output_item.added` → (`reasoning_summary_part.added`
+→ `reasoning_summary_text.delta`×N → `…done` when the agent reasons) →
+`content_part.added` → `output_text.delta`×N → `output_text.done` →
+`content_part.done` → `output_item.done` → `response.completed` (no `[DONE]`
+sentinel, matching the Responses spec). Function calls emit
 `response.function_call_arguments.done` + a `function_call` output item.
 
 ### `GET /v1/catalog` — public

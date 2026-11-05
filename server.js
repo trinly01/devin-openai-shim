@@ -385,8 +385,10 @@ class AcpClient {
     }
     if (msg.method === "session/update") {
       const { sessionId, update } = msg.params ?? {};
-      if (update?.sessionUpdate === "agent_message_chunk" && update.content?.text) {
-        this.chunkHandlers.get(sessionId)?.(update.content.text);
+      const kind = update?.sessionUpdate === "agent_thought_chunk" ? "thought"
+        : update?.sessionUpdate === "agent_message_chunk" ? "text" : null;
+      if (kind && update.content?.text) {
+        this.chunkHandlers.get(sessionId)?.(kind, update.content.text);
       }
       return;
     }
@@ -548,11 +550,15 @@ async function acpChat(model, convKey, messages, onChunk) {
     // ACP sessions keep context — send only the new user turn if the session
     // already has history, else the flattened transcript.
     const blocks = s.hasHistory ? (await lastUserBlocks(messages) ?? await messagesToBlocks(messages)) : await messagesToBlocks(messages);
-    let acc = "";
+    let acc = "", thought = "";
+    const cb = (kind, t) => {
+      if (kind === "thought") thought += t; else acc += t;
+      onChunk?.(kind, t);
+    };
     try {
-      const r = await client.prompt(s.sessionId, blocks, (t) => { acc += t; onChunk?.(t); });
+      const r = await client.prompt(s.sessionId, blocks, cb);
       s.hasHistory = true;
-      return { text: acc, usage: r?.usage ?? null };
+      return { text: acc, thought, usage: r?.usage ?? null };
     } catch (e) {
       // Auth failure can't be fixed by recreating the session — kick the
       // login window and fail fast instead of a pointless replay.
@@ -560,10 +566,10 @@ async function acpChat(model, convKey, messages, onChunk) {
       // Session may have died with a restarted acp process — recreate once.
       s.sessionId = await client.newSession();
       s.hasHistory = false;
-      acc = "";
-      const r = await client.prompt(s.sessionId, await messagesToBlocks(messages), (t) => { acc += t; onChunk?.(t); });
+      acc = ""; thought = "";
+      const r = await client.prompt(s.sessionId, await messagesToBlocks(messages), cb);
       s.hasHistory = true;
-      return { text: acc, usage: r?.usage ?? null };
+      return { text: acc, thought, usage: r?.usage ?? null };
     }
   });
   s.busy = job;
@@ -635,7 +641,7 @@ const openaiError = (res, status, message, type = "invalid_request_error") =>
 const unsupported = (name) => (_req, res) =>
   openaiError(res, 501, `${name} is not supported by this shim (backed by Devin CLI)`, "unsupported_endpoint");
 
-function buildChoice(text, body, index = 0) {
+function buildChoice(text, body, index = 0, thought = "") {
   const toolCall = body.tools?.length ? parseToolCall(text, body.tools) : null;
   const clean = toolCall ? "" : applyPostHoc(text, body);
   return {
@@ -644,6 +650,7 @@ function buildChoice(text, body, index = 0) {
       role: "assistant",
       content: toolCall ? null : clean,
       ...(toolCall ? { tool_calls: [toolCall] } : {}),
+      ...(thought ? { reasoning_content: thought } : {}),
     },
     finish_reason: toolCall ? "tool_calls" : (body.max_tokens ?? body.max_completion_tokens) && clean.length >= (body.max_tokens ?? body.max_completion_tokens) * 4 ? "length" : "stop",
     _promptText: text,
@@ -673,11 +680,14 @@ async function generateOne(body, onChunk, convKeyOverride) {
   }
   if (body.response_format?.type === "json_object") {
     msgs.unshift({ role: "system", content: "Respond with a single valid JSON object only. No prose, no markdown fences." });
+  } else if (body.response_format?.type === "json_schema") {
+    const js = body.response_format.json_schema ?? {};
+    msgs.unshift({ role: "system", content: `Respond with a single JSON object that validates against this JSON Schema. No prose, no markdown fences.\nSchema: ${JSON.stringify(js.schema ?? js)}` });
   }
   const r = TRANSPORT === "acp"
     ? await acpChat(model, convKey, msgs, onChunk)
     : await runDevinPrint(flattenMessages(msgs), model).then((text) => ({ text, usage: null }));
-  return { ...r, model };
+  return { ...r, model, thought: r.thought ?? "" };
 }
 
 // Non-streaming core, shared by the route and the batch processor.
@@ -690,7 +700,7 @@ async function runChatCompletion(body) {
     Array.from({ length: n }, (_, i) => generateOne(body, undefined, `${baseKey}#${i}`)),
   );
   const estPrompt = estimateTokens(JSON.stringify(body.messages));
-  const choices = results.map((r, i) => buildChoice(r.text, body, i));
+  const choices = results.map((r, i) => buildChoice(r.text, body, i, r.thought));
   const promptToks = results.reduce((a, r) => a + (r.usage?.inputTokens ?? estPrompt), 0);
   const completionToks = results.reduce((a, r) => a + (r.usage?.outputTokens ?? estimateTokens(r.text)), 0);
   const cachedToks = results.reduce((a, r) => a + (r.usage?.cachedReadTokens ?? 0), 0);
@@ -740,9 +750,10 @@ app.post("/v1/chat/completions", async (req, res) => {
       // SSE comment pings keep the connection alive across proxies while the
       // agent is silent (acp first-token latency can be many seconds).
       heartbeat = setInterval(() => res.write(": hb\n\n"), 15000);
-      const { text, usage } = await generateOne(body, (t) => send({ content: t }));
+      const { text, thought, usage } = await generateOne(body, (kind, t) =>
+        send(kind === "thought" ? { reasoning_content: t } : { content: t }));
       clearInterval(heartbeat);
-      const choice = buildChoice(text, body);
+      const choice = buildChoice(text, body, 0, thought);
       if (choice.message.tool_calls) send({ tool_calls: choice.message.tool_calls });
       send({}, choice.finish_reason);
       if (body.stream_options?.include_usage) {
@@ -770,7 +781,12 @@ app.post("/v1/chat/completions", async (req, res) => {
 // the standard event sequence, store/metadata passthrough, text.format.
 // ---------------------------------------------------------------------------
 
-const respStore = new Map(); // resp_id -> conversation key (previous_response_id)
+const respStore = new Map(); // resp_id -> { convKey, response } (bounded)
+function respStoreSet(id, convKey, response) {
+  const prev = respStore.get(id);
+  respStore.set(id, { convKey: convKey ?? prev?.convKey, response: response ?? prev?.response });
+  if (respStore.size > 500) respStore.delete(respStore.keys().next().value); // FIFO cap
+}
 
 function responsesInputToMessages(input) {
   if (typeof input === "string") return [{ role: "user", content: input }];
@@ -801,12 +817,32 @@ function responsesInputToMessages(input) {
 
 const rid = (p) => `${p}_${crypto.randomBytes(12).toString("hex")}`;
 
-function buildResponse(id, text, body, usage, status = "completed") {
+// If the model called the emulated image_generation built-in, swap the
+// function_call item for a real image_generation_call (SVG pipeline result).
+async function resolveBuiltinCalls(normBody, final) {
+  const last = final.output[final.output.length - 1];
+  if (!normBody.__imageGen || last?.type !== "function_call" || last.name !== "image_generation") return final;
+  try {
+    const args = JSON.parse(last.arguments || "{}");
+    const svg = await generateImage(args.prompt ?? "");
+    final.output[final.output.length - 1] = {
+      id: rid("ig"), type: "image_generation_call", status: "completed",
+      result: Buffer.from(svg).toString("base64"),
+    };
+  } catch { /* leave function_call as-is on failure */ }
+  return final;
+}
+
+function buildResponse(id, text, body, usage, status = "completed", thought = "") {
   const toolCall = body.tools?.length ? parseToolCall(text, body.tools) : null;
   const clean = toolCall ? "" : applyPostHoc(text, body);
-  const output = toolCall
-    ? [{ type: "function_call", id: rid("fc"), call_id: toolCall.id, name: toolCall.function.name, arguments: toolCall.function.arguments, status: "completed" }]
-    : [{ id: rid("msg"), type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: clean, annotations: [] }] }];
+  const output = [];
+  if (thought) {
+    output.push({ id: rid("rs"), type: "reasoning", status: "completed", summary: [{ type: "summary_text", text: thought }] });
+  }
+  output.push(toolCall
+    ? { type: "function_call", id: rid("fc"), call_id: toolCall.id, name: toolCall.function.name, arguments: toolCall.function.arguments, status: "completed" }
+    : { id: rid("msg"), type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: clean, annotations: [] }] });
   const it = usage?.inputTokens ?? estimateTokens(JSON.stringify(body.messages));
   const ot = usage?.outputTokens ?? estimateTokens(toolCall ? toolCall.function.arguments : clean);
   return {
@@ -826,29 +862,56 @@ function buildResponse(id, text, body, usage, status = "completed") {
 function normalizeResponsesRequest(body, sessionHeader) {
   let convKey;
   if (body.previous_response_id) {
-    convKey = respStore.get(body.previous_response_id);
-    if (!convKey) return { error: `previous_response_id '${body.previous_response_id}' not found` };
+    const prev = respStore.get(body.previous_response_id);
+    if (!prev) return { error: `previous_response_id '${body.previous_response_id}' not found` };
+    convKey = prev.convKey;
   } else {
     convKey = `resp:${body.user ?? sessionHeader ?? crypto.randomUUID()}`;
   }
+  // Built-in tool declarations: function tools pass through; image_generation
+  // becomes a real callable (SVG pipeline); web_search maps to the agent's
+  // native tools via a hint; the rest are accepted but have no backend
+  // equivalent (code_interpreter/local_shell need exec — denied by policy).
+  const fnTools = [], builtinNotes = [];
+  let hasImageGen = false;
+  for (const t of body.tools ?? []) {
+    if (t.type === "image_generation") { hasImageGen = true; continue; }
+    if (t.type === "web_search" || t.type === "web_search_preview") { builtinNotes.push("live web search and URL fetching"); continue; }
+    if (t.type === "function") {
+      fnTools.push(t.function ? t : { type: "function", function: { name: t.name, description: t.description, parameters: t.parameters, strict: t.strict } });
+    }
+    // file_search/code_interpreter/local_shell/computer_use/mcp etc: dropped —
+    // no honest backend equivalent under the read-only policy.
+  }
+  if (hasImageGen) fnTools.push({
+    type: "function",
+    function: {
+      name: "image_generation",
+      description: "Generate an image from a text prompt. Returns an image_generation_call result.",
+      parameters: { type: "object", properties: { prompt: { type: "string" }, size: { type: "string" } }, required: ["prompt"] },
+    },
+  });
+
   const normBody = {
     model: body.model,
     messages: [
       ...(body.instructions ? [{ role: "system", content: body.instructions }] : []),
+      ...(builtinNotes.length ? [{ role: "system", content: `Built-in tools declared by the client (${builtinNotes.join(", ")}) are available through your own internal tools — use them when the request needs them.` }] : []),
       ...responsesInputToMessages(body.input),
     ],
-    tools: (body.tools ?? []).map((t) =>
-      t.type === "function" && !t.function
-        ? { type: "function", function: { name: t.name, description: t.description, parameters: t.parameters, strict: t.strict } }
-        : t),
+    tools: fnTools,
+    __imageGen: hasImageGen,
     tool_choice: body.tool_choice,
     max_tokens: body.max_output_tokens,
     user: body.user,
     previous_response_id: body.previous_response_id ?? null,
     store: body.store,
     metadata: body.metadata,
-    response_format: body.text?.format?.type === "json_object" || body.text?.format?.type === "json_schema"
-      ? { type: "json_object" } : undefined,
+    response_format: body.text?.format?.type === "json_object"
+      ? { type: "json_object" }
+      : body.text?.format?.type === "json_schema"
+        ? { type: "json_schema", json_schema: { name: body.text.format.name ?? "response", schema: body.text.format.schema ?? {}, strict: body.text.format.strict ?? true } }
+        : undefined,
   };
   return { convKey, normBody };
 }
@@ -866,6 +929,25 @@ app.post("/v1/responses", async (req, res) => {
   if (!normBody.messages.length) return openaiError(res, 400, "input produced no messages");
 
   const respId = rid("resp");
+  // Register immediately so GET /v1/responses/:id works while generating.
+  const placeholder = buildResponse(respId, "", normBody, null, "in_progress");
+  placeholder.output = [];
+  respStoreSet(respId, convKey, placeholder);
+
+  // background:true — return queued, generate async, poll via GET.
+  if (body.background) {
+    res.json({ ...placeholder, status: "queued" });
+    generateOne(normBody, undefined, convKey).then(async ({ text, thought, usage }) => {
+      respStoreSet(respId, convKey, await resolveBuiltinCalls(normBody, buildResponse(respId, text, normBody, usage, "completed", thought)));
+    }).catch((e) => {
+      const failed = buildResponse(respId, "", normBody, null, "failed");
+      failed.output = [];
+      failed.error = { code: "server_error", message: e.message };
+      respStoreSet(respId, convKey, failed);
+    });
+    return;
+  }
+
   let heartbeat = null;
   try {
     if (body.stream) {
@@ -873,42 +955,103 @@ app.post("/v1/responses", async (req, res) => {
       res.setHeader("Cache-Control", "no-cache");
       res.setHeader("Connection", "keep-alive");
       const ev = (type, payload) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`);
-      const msgId = rid("msg"), part = { type: "output_text", text: "", annotations: [] };
-      const item = { id: msgId, type: "message", status: "in_progress", role: "assistant", content: [] };
 
       ev("response.created", { response: { ...buildResponse(respId, "", normBody, null, "in_progress"), output: [] } });
       ev("response.in_progress", { response: { id: respId, status: "in_progress" } });
-      ev("response.output_item.added", { output_index: 0, item });
-      ev("response.content_part.added", { item_id: msgId, output_index: 0, content_index: 0, part });
-      heartbeat = setInterval(() => res.write(": hb\n\n"), 15000);
-      const { text, usage } = await generateOne(normBody, (t) => ev("response.output_text.delta", { item_id: msgId, output_index: 0, content_index: 0, delta: t }), convKey);
-      clearInterval(heartbeat);
 
-      const final = buildResponse(respId, text, normBody, usage);
-      if (final.output[0].type === "function_call") {
-        const fc = final.output[0];
-        ev("response.output_item.added", { output_index: 0, item: { ...fc, status: "in_progress" } });
-        ev("response.function_call_arguments.done", { item_id: fc.id, output_index: 0, arguments: fc.arguments });
-        ev("response.output_item.done", { output_index: 0, item: fc });
+      // Items are opened lazily in arrival order: reasoning chunks become a
+      // `reasoning` output item, text chunks a `message` item.
+      let outIdx = 0, reasoning = null, msg = null;
+      const ensureReasoning = () => {
+        if (reasoning && !reasoning.closed) return reasoning;
+        reasoning = { id: rid("rs"), idx: outIdx++, text: "", closed: false };
+        ev("response.output_item.added", { output_index: reasoning.idx, item: { id: reasoning.id, type: "reasoning", summary: [] } });
+        ev("response.reasoning_summary_part.added", { item_id: reasoning.id, output_index: reasoning.idx, summary_index: 0, part: { type: "summary_text", text: "" } });
+        return reasoning;
+      };
+      const closeReasoning = () => {
+        if (!reasoning || reasoning.closed) return;
+        reasoning.closed = true;
+        const r = reasoning;
+        ev("response.reasoning_summary_text.done", { item_id: r.id, output_index: r.idx, summary_index: 0, text: r.text });
+        ev("response.reasoning_summary_part.done", { item_id: r.id, output_index: r.idx, summary_index: 0, part: { type: "summary_text", text: r.text } });
+        ev("response.output_item.done", { output_index: r.idx, item: { id: r.id, type: "reasoning", status: "completed", summary: [{ type: "summary_text", text: r.text }] } });
+      };
+      const ensureMessage = () => {
+        if (msg) return msg;
+        msg = { id: rid("msg"), idx: outIdx++, part: { type: "output_text", text: "", annotations: [] } };
+        ev("response.output_item.added", { output_index: msg.idx, item: { id: msg.id, type: "message", status: "in_progress", role: "assistant", content: [] } });
+        ev("response.content_part.added", { item_id: msg.id, output_index: msg.idx, content_index: 0, part: msg.part });
+        return msg;
+      };
+
+      heartbeat = setInterval(() => res.write(": hb\n\n"), 15000);
+      const { text, thought, usage } = await generateOne(normBody, (kind, t) => {
+        if (kind === "thought") {
+          const r = ensureReasoning();
+          r.text += t;
+          ev("response.reasoning_summary_text.delta", { item_id: r.id, output_index: r.idx, summary_index: 0, delta: t });
+        } else {
+          closeReasoning();
+          const m = ensureMessage();
+          ev("response.output_text.delta", { item_id: m.id, output_index: m.idx, content_index: 0, delta: t });
+        }
+      }, convKey);
+      clearInterval(heartbeat);
+      closeReasoning();
+
+      const final = await resolveBuiltinCalls(normBody, buildResponse(respId, text, normBody, usage, "completed", thought));
+      const lastItem = final.output[final.output.length - 1];
+      const lastIdx = final.output.length - 1;
+      const closeMessage = () => {
+        if (!msg) return;
+        ev("response.output_text.done", { item_id: msg.id, output_index: msg.idx, content_index: 0, text: msg.part.text });
+        ev("response.content_part.done", { item_id: msg.id, output_index: msg.idx, content_index: 0, part: { ...msg.part, text: msg.part.text } });
+        ev("response.output_item.done", { output_index: msg.idx, item: { id: msg.id, type: "message", status: "completed", role: "assistant", content: [msg.part] } });
+      };
+      if (lastItem.type === "function_call") {
+        ev("response.output_item.added", { output_index: lastIdx, item: { ...lastItem, status: "in_progress" } });
+        ev("response.function_call_arguments.done", { item_id: lastItem.id, output_index: lastIdx, arguments: lastItem.arguments });
+        ev("response.output_item.done", { output_index: lastIdx, item: lastItem });
+        closeMessage(); // raw tool_call JSON may have streamed as text first
+      } else if (lastItem.type === "image_generation_call") {
+        ev("response.output_item.added", { output_index: lastIdx, item: { ...lastItem, status: "in_progress" } });
+        ev("response.output_item.done", { output_index: lastIdx, item: lastItem });
+        closeMessage();
+      } else if (msg) {
+        ev("response.output_text.done", { item_id: msg.id, output_index: msg.idx, content_index: 0, text: final.output_text });
+        ev("response.content_part.done", { item_id: msg.id, output_index: msg.idx, content_index: 0, part: { ...msg.part, text: final.output_text } });
+        ev("response.output_item.done", { output_index: msg.idx, item: { id: msg.id, type: "message", status: "completed", role: "assistant", content: [{ ...msg.part, text: final.output_text }] } });
       } else {
-        ev("response.output_text.done", { item_id: msgId, output_index: 0, content_index: 0, text: final.output_text });
-        ev("response.content_part.done", { item_id: msgId, output_index: 0, content_index: 0, part: { ...part, text: final.output_text } });
-        ev("response.output_item.done", { output_index: 0, item: { ...item, status: "completed", content: [{ ...part, text: final.output_text }] } });
+        // No text chunks arrived (e.g. empty response) — emit the final item.
+        const m = final.output[final.output.length - 1];
+        ev("response.output_item.added", { output_index: outIdx, item: { ...m, status: "in_progress" } });
+        ev("response.output_item.done", { output_index: outIdx, item: m });
       }
       ev("response.completed", { response: final });
-      respStore.set(respId, convKey);
+      respStoreSet(respId, convKey, final);
       return res.end();
     }
 
-    const { text, usage } = await generateOne(normBody, undefined, convKey);
-    const final = buildResponse(respId, text, normBody, usage);
-    respStore.set(respId, convKey);
+    const { text, thought, usage } = await generateOne(normBody, undefined, convKey);
+    const final = await resolveBuiltinCalls(normBody, buildResponse(respId, text, normBody, usage, "completed", thought));
+    respStoreSet(respId, convKey, final);
     res.json(final);
   } catch (e) {
     if (heartbeat) clearInterval(heartbeat);
     if (res.headersSent) return res.end();
     openaiError(res, 502, e.message, "upstream_error");
   }
+});
+
+// Response retrieval + deletion (background/polling support).
+app.get("/v1/responses/:id", (req, res) => {
+  const e = respStore.get(req.params.id);
+  e ? res.json(e.response) : openaiError(res, 404, "response not found");
+});
+app.delete("/v1/responses/:id", (req, res) => {
+  if (!respStore.delete(req.params.id)) return openaiError(res, 404, "response not found");
+  res.json({ id: req.params.id, object: "response", deleted: true });
 });
 
 // Every catalog model is servable — each spawns its own acp process on first
