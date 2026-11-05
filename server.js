@@ -638,6 +638,22 @@ app.use((req, res, next) => {
 const openaiError = (res, status, message, type = "invalid_request_error") =>
   res.status(status).json({ error: { message, type, param: null, code: null } });
 
+// Cloudflare's free proxy timeout is 100s — a non-stream agent turn can run
+// minutes. If the request is still in flight at 90s, flush headers so the
+// edge sees a started response (524 avoided); the body follows whenever the
+// agent finishes. Returns a cancel fn — call it when the response ends.
+// Errors after the flush degrade to HTTP 200 + error JSON body.
+function cfFlush(res, ms = 90_000) {
+  const t = setTimeout(() => {
+    if (!res.headersSent) {
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.flushHeaders();
+    }
+  }, ms);
+  t.unref?.();
+  return () => clearTimeout(t);
+}
+
 const unsupported = (name) => (_req, res) =>
   openaiError(res, 501, `${name} is not supported by this shim (backed by Devin CLI)`, "unsupported_endpoint");
 
@@ -766,10 +782,12 @@ app.post("/v1/chat/completions", async (req, res) => {
       return res.end();
     }
 
+    const done = cfFlush(res);
     res.json(await runChatCompletion(body));
+    done();
   } catch (e) {
     if (heartbeat) clearInterval(heartbeat);
-    if (res.headersSent) return res.end();
+    if (res.headersSent) return res.end(JSON.stringify({ error: { message: e.message, type: "upstream_error", param: null, code: null } }));
     openaiError(res, 502, e.message, "upstream_error");
   }
 });
@@ -1036,10 +1054,12 @@ app.post("/v1/responses", async (req, res) => {
     const { text, thought, usage } = await generateOne(normBody, undefined, convKey);
     const final = await resolveBuiltinCalls(normBody, buildResponse(respId, text, normBody, usage, "completed", thought));
     respStoreSet(respId, convKey, final);
+    const done = cfFlush(res);
     res.json(final);
+    done();
   } catch (e) {
     if (heartbeat) clearInterval(heartbeat);
-    if (res.headersSent) return res.end();
+    if (res.headersSent) return res.end(JSON.stringify({ error: { message: e.message, type: "upstream_error", param: null, code: null } }));
     openaiError(res, 502, e.message, "upstream_error");
   }
 });
@@ -1158,6 +1178,10 @@ app.get("/v1/catalog", async (req, res) => {
         models.push(m);
       }
     }
+    // Public metadata — safe for edge caching. Requests carrying
+    // Authorization bypass CF cache by default, so authed callers always
+    // get the full (paid-inclusive) view from origin.
+    res.setHeader("Cache-Control", "public, max-age=60");
     res.json({
       object: "list",
       served_model: DEVIN_MODEL,
@@ -1404,8 +1428,11 @@ app.post("/v1/moderations", async (req, res) => {
         categories, category_scores: scores,
       });
     }
+    const done = cfFlush(res);
     res.json({ id: `modr-${crypto.randomBytes(12).toString("hex")}`, model: req.body?.model ?? "omni-moderation-emulated", results });
+    done();
   } catch (e) {
+    if (res.headersSent) return res.end(JSON.stringify({ error: { message: `moderation failed: ${e.message}`, type: "upstream_error", param: null, code: null } }));
     openaiError(res, 502, `moderation failed: ${e.message}`, "upstream_error");
   }
 });
@@ -1440,8 +1467,11 @@ app.post("/v1/images/generations", async (req, res) => {
         data.push({ b64_json: Buffer.from(svg).toString("base64"), revised_prompt: prompt });
       }
     }
+    const done = cfFlush(res);
     res.json({ created: Math.floor(Date.now() / 1000), data });
+    done();
   } catch (e) {
+    if (res.headersSent) return res.end(JSON.stringify({ error: { message: `image generation failed: ${e.message}`, type: "upstream_error", param: null, code: null } }));
     openaiError(res, 502, `image generation failed: ${e.message}`, "upstream_error");
   }
 });
