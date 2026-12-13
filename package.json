@@ -8,6 +8,6 @@
     "start": "node --env-file-if-exists=.env server.js"
   },
   "dependencies": {
-    "express": "^4.21.2"
+    "fastify": "^5.12.9"
   }
 }

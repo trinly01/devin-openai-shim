@@ -35,13 +35,44 @@ need exec).
 
 ## How it works
 
-- Default transport is `devin acp` (`TRANSPORT=acp`): long-lived JSON-RPC
-  processes over newline-delimited stdio — **one per requested model**
-  (`acpFor(model)` pool, spawned lazily). Sessions persist per conversation key
-  (OpenAI `user` field or `x-session-id` header) → real multi-turn, and
+- Default transport is `devin acp` (`TRANSPORT=acp`): **one shared long-lived
+  JSON-RPC process** over newline-delimited stdio serves every base model —
+  since CLI v3000.17 sessions carry per-session config (`model`,
+  `thought_level`, `speed`, `mode`) set via `session/set_config_option`,
+  verified concurrent across sessions in one process. Flattened catalog
+  variants (`swe-2-1-high`, `swe-2-1-low-lightning`) are decomposed into
+  base+dimensions with the CLI's own suffix vocabulary (the same
+  decomposition the CLI applies to `--model` at spawn — verified:
+  `swe-2-1-low-lightning` → base `swe-2-1-medium` + low + ultrafast;
+  `-priority` variants map to `…-priority` base entries, which have no
+  `speed` dimension). Uids that don't decompose fall back to a dedicated
+  `--model` process per uid. Sessions persist per conversation key (OpenAI
+  `user` field or `x-session-id` header) → real multi-turn, and
   `session/update` chunks → real SSE streaming.
+- Session config is applied in order model → thought_level → speed → mode
+  (thought/speed options are model-dependent — each `set_config_option`
+  response carries refreshed options). `thought_level` options vary per
+  model (swe-2-high: medium/high/max; swe-2-1-medium: low…max) — requested
+  levels clamp to the nearest available rank (low<medium<high<xhigh<max).
+  OpenAI `reasoning_effort` maps none/minimal/low→low, medium→medium,
+  high→high, xhigh→xhigh. Extensions: `thought_level`/`speed` body params
+  (exact CLI values) on both endpoints; Responses API also reads
+  `reasoning.effort`. Each distinct (model, thought, speed, mode, convKey)
+  tuple is a separate conversation session.
+- Client disconnect mid-turn sends `session/cancel` (a JSON-RPC
+  notification — as a request it errors "Method not found"; tested: turn
+  ends promptly when notified). `session/close` fires on TTL expiry.
+- Sessions survive shim restarts: the convKey→sessionId map persists to
+  `.data/sessions.json` (debounced writes, capped 200); on next use after a
+  restart the shim reattaches with `session/load` (CLI keeps sessions in
+  its daemon-backed SQLite — verified cross-process). Replayed history
+  during load is inert because chunk handlers register only during
+  `session/prompt`. Failed loads fall back to a fresh session.
 - Fallback transport `TRANSPORT=print` spawns `devin -p` per request
   (stateless, single-chunk stream, history flattened into the prompt).
+  The prompt is **piped on stdin** — CLI ≥ v3000.16.11 reads piped stdin
+  when no prompt argument is given, which sidesteps the Windows 32k
+  command-line length limit.
 - `SHIM_CONFIG` selects the permission profile passed via `--config`:
   `safe` (default, `devin-safe.json`) denies local `exec`/`edit`/`Write(**)`
   but **allows remote tools**: `mcp__*` (MCP servers in the CLI config —
@@ -70,12 +101,16 @@ need exec).
   prompt-injected (best-effort, no guaranteed validation/repair loop).
   Sampling params are no-ops.
 - Request `model` is validated against the account catalog (`devin models
-  list`, cached): any `model_uid` is servable — the first request for a
-  model lazily spawns a dedicated `devin acp --model <id>` process (the CLI
-  pins `--model` at spawn → process-per-model pool, sessions per process).
+  list`, cached): any `model_uid` is servable — base models (the ~185
+  entries in the ACP session `model` config option) run in the shared
+  process, flattened variants decompose (see How it works), exotic uids
+  spawn a dedicated `devin acp --model <id>` process.
   Unknown ids → `404 model_not_found`; `DEVIN_MODEL` is the default when
   `model` is omitted and the only guaranteed-servable id if the catalog is
-  unreachable. `/v1/models` lists the whole catalog.
+  unreachable. `/v1/models` lists the whole catalog. `/v1/catalog` entries
+  carry `supports_images` captured from the ACP model options' `_meta`
+  (`cognition.ai/supportsImages`) — the CLI's own `models list` JSON does
+  NOT include image capability, the ACP layer is the only source.
 - Multimodal input (acp only): `image_url` content parts → ACP `image` blocks
   (data: URLs decode directly; http(s) fetched shim-side, 15 s / 20 MB caps);
   `file` parts with text/* base64 inline as text. ACP `initialize` reports
@@ -89,6 +124,7 @@ need exec).
 ```bash
 npm install
 npm start                                # http://127.0.0.1:8787
+node test-e2e.mjs                        # full smoke suite (41 checks, free-tier models only)
 K=$(sed -n 's/^SHIM_API_KEY_MAIN=//p' .env | tr -d '\r')   # key from .env
 curl http://127.0.0.1:8787/health -H "Authorization: Bearer $K"   # smoke test
 curl http://127.0.0.1:8787/v1/chat/completions \
@@ -248,10 +284,36 @@ Canonical topics and where they live in those docs:
 - **`devin acp` does not accept `--config`** (only `--model`, `--agent-type`,
   `--refusal-fallback`). `--config` is a global flag and must precede the
   subcommand: `devin --config devin-readonly.json acp --model ...`.
-- ACP sessions are per-process: if `devin acp` exits, the shim recreates the
-  session on next prompt and replays the flattened history once.
+- ACP protocol (verified on v3000.17.16): `session/new` does NOT accept
+  upfront config — set options after creation. `session/set_config_option`
+  validates values (invalid → `-32602` with a useful message).
+  `session/cancel` is a notification — as a request it errors "Method not
+  found". `session/load` works cross-process (daemon-backed SQLite store).
+  `session/close` exists and frees resources. `session/prompt` still
+  returns `usage` (input/output/total/cachedRead). New update kinds
+  (`config_option_update`, `session_info_update`, `usage_update`,
+  `available_commands_update`) stream alongside the chunks — the shim only
+  consumes `agent_message_chunk`/`agent_thought_chunk`.
+- **Never send `session/new` before `initialize` resolves** — the server
+  answers `-32600 Invalid request` (bootstrap races hit this).
+- If the shared `devin acp` exits, the shim recreates sessions on next
+  prompt and replays the flattened history once — same as before, and the
+  CLI's own session store usually makes even that unnecessary.
 - ACP reference (method names, `session/update` chunk shape):
   https://agentclientprotocol.com — JSON-RPC 2.0, newline-delimited frames.
+- **Fastify 5 migration gotchas** (learned the hard way):
+  - DELETE/GET requests with `Content-Type: application/json` but empty
+    bodies are a strict-parser 400 (`FST_ERR_CTP_EMPTY_JSON_BODY`) — the
+    shim overrides the JSON parser to be lenient; many OpenAI clients send
+    that header on every call. Don't remove the override.
+  - SSE/file-download paths `reply.hijack()` and write raw — hooks
+    (CORS/auth logging) don't run for hijacked responses, so those paths
+    set CORS headers manually.
+  - `cfFlush` writes headers directly on `reply.raw`; once flushed, the
+    route must `reply.raw.end(json)` instead of `reply.send()` or Node
+    throws ERR_HTTP_HEADERS_SENT.
+  - Multipart/unknown content types are collected as raw Buffers via
+    content-type parsers (`multipart/form-data` + `*`).
 - In `print` mode, a permission prompt can't render — anything not
   auto-approved or denied may hang until `DEVIN_TIMEOUT_MS`. Keep the deny
   list complete.

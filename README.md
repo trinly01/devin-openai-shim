@@ -51,10 +51,22 @@ Two transports, selected by `TRANSPORT`:
 
 | `acp` (default) | `print` |
 |---|---|
-| One long-lived `devin acp` process **per model** (JSON-RPC/stdio) | Spawns `devin -p` per request |
-| Real streamed chunks | Single-chunk SSE (fake streaming) |
-| Persistent sessions → real multi-turn | Stateless; history replayed as text |
-| Recovers sessions after process restart | — |
+| **One shared `devin acp` process for all models** (JSON-RPC/stdio) | Spawns `devin -p` per request, prompt piped on stdin |
+| Per-session model / thinking-level / speed config | Stateless; history replayed as text |
+| Real streamed chunks, real multi-turn, turn cancellation | Single-chunk SSE (fake streaming) |
+| Sessions survive shim restarts (CLI session store + `session/load`) | — |
+
+Requires Devin CLI v3000.17+ for full functionality. The HTTP layer is
+Fastify 5.
+
+**How model serving works (acp):** since CLI v3000.17 the ACP server exposes
+per-session configuration — `model`, `thought_level`, `speed`, `mode` — so
+one long-lived process serves every base model concurrently instead of one
+process per model. Flattened catalog variants (`swe-2-1-high`,
+`swe-2-1-low-lightning`, …) are decomposed into base + dimensions using the
+CLI's own suffix vocabulary (the same decomposition the CLI applies to
+`--model` at spawn). Rare uids that don't decompose (exotic fusion combos)
+fall back to a dedicated `--model` process each.
 
 ## Run
 
@@ -150,10 +162,11 @@ combine (AND):
 `recommended` is a shim-side heuristic: `cost_tier == "Free"` or the
 configured default (`default: true` → `DEVIN_MODEL`). Each entry carries
 `free`, `recommended`, `cost_tier`, `cost_summary`, `context_tokens`,
-`is_new`, `is_beta`, `aliases`, `family`. `served: true` on every entry —
-any catalog model can be requested (each gets its own `devin acp` process
-on first use). The response's `authenticated` flag tells whether the full
-or free-only view was served; unauthenticated `?filter=paid` is a 401.
+`is_new`, `is_beta`, `aliases`, `family`, `supports_images` (per-model
+metadata captured from the ACP layer). `served: true` on every entry — any
+catalog model can be requested. The response's `authenticated` flag tells
+whether the full or free-only view was served; unauthenticated
+`?filter=paid` is a 401.
 
 ## Request compatibility
 
@@ -174,6 +187,10 @@ or free-only view was served; unauthenticated `?filter=paid` is a 401.
 | `functions` / `function_call` (legacy) | ✅ normalized to `tools` / `tool_choice` |
 | CORS | ✅ `Access-Control-Allow-Origin: *` + `OPTIONS` preflight |
 | SSE heartbeat | ✅ `: hb` comment every 15 s during generation |
+| `reasoning_effort` | ✅ mapped onto the CLI's per-model thinking levels (`low`/`medium`/`high`/`xhigh`), clamped to what the model actually offers |
+| `thought_level` · `speed` (extensions) | ✅ exact CLI values — `low`/`medium`/`high`/`xhigh`/`max` and `standard`/`ultrafast`; per-session, both endpoints (Responses API also reads `reasoning.effort`) |
+| client disconnect | ✅ cancels the agent turn server-side (`session/cancel`) — aborted streams stop burning tokens |
+| shim restart | ✅ conversations survive — the session map persists to `.data/sessions.json` and reattaches via `session/load` (the CLI keeps sessions in its own daemon-backed store) |
 | `temperature`, `top_p`, penalties, `seed`, `logprobs` | ❌ accepted, ignored — the CLI exposes no sampling controls |
 | `usage` | ✅ **real counts** incl. `prompt_tokens_details.cached_tokens` (acp); `estimated: true` flag on print fallback |
 
@@ -194,7 +211,7 @@ and `/v1/images/serve/*` (unguessable IDs for generated images).
 
 | Var | Default | Purpose |
 |-----|---------|---------|
-| `DEVIN_MODEL` | `swe-2-high` | Default model when requests omit `model`; any catalog model is servable per-request (one `devin acp` process each, spawned lazily) |
+| `DEVIN_MODEL` | `swe-2-high` | Default model when requests omit `model`; any catalog model is servable per-request (base models share one acp process) |
 | `TRANSPORT` | `acp` | `acp` (persistent, streaming) or `print` (spawn per call) |
 | `PORT` / `HOST` | `8787` / `127.0.0.1` | Bind address (keep localhost) |
 | `SHIM_API_KEY` | unset (open) | If set, required as `Authorization: Bearer`. Multi-key: comma-separated `name:key` pairs, or one per line via `SHIM_API_KEY_<NAME>=<secret>` (both combine). Per-key usage at `GET /v1/access`; one `[access]` line per request, denials logged |

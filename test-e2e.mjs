@@ -1,0 +1,190 @@
+// End-to-end smoke suite for devin-openai-shim. Run with the server up:
+//   node test-e2e.mjs
+// Uses SHIM_API_KEY_MAIN from .env. Only free-tier models are exercised.
+import fs from "node:fs";
+
+const BASE = process.env.SHIM_BASE ?? "http://127.0.0.1:8787";
+const env = fs.readFileSync(new URL("./.env", import.meta.url), "utf8");
+const KEY = env.match(/^SHIM_API_KEY_MAIN=(.+)$/m)?.[1]?.trim();
+if (!KEY) { console.error("no SHIM_API_KEY_MAIN in .env"); process.exit(1); }
+
+const H = { Authorization: `Bearer ${KEY}`, "Content-Type": "application/json" };
+let pass = 0, fail = 0;
+const results = [];
+function check(name, cond, detail = "") {
+  if (cond) { pass++; results.push(`PASS ${name}`); }
+  else { fail++; results.push(`FAIL ${name} ${detail}`); }
+}
+const timed = async (name, fn) => {
+  const t0 = Date.now();
+  try { await fn(); } catch (e) { check(name, false, `threw: ${e.message}`); }
+  if (results.length) results[results.length - 1] += ` (+${Date.now() - t0}ms)`;
+};
+
+async function post(path, body, extra = {}) {
+  return fetch(`${BASE}${path}`, { method: "POST", headers: H, body: JSON.stringify(body), ...extra });
+}
+
+// 1. chat completion non-stream, default model
+await timed("chat.nonstream", async () => {
+  const r = await post("/v1/chat/completions", { messages: [{ role: "user", content: "Reply with exactly: pong" }], user: "e2e-chat1" });
+  check("chat.nonstream.status", r.status === 200, `got ${r.status}`);
+  const j = await r.json();
+  check("chat.nonstream.shape", j.object === "chat.completion" && j.choices?.[0]?.message?.role === "assistant");
+  check("chat.nonstream.content", /pong/i.test(j.choices?.[0]?.message?.content ?? ""), `content=${JSON.stringify(j.choices?.[0]?.message?.content)?.slice(0, 80)}`);
+  check("chat.nonstream.realUsage", typeof j.usage?.prompt_tokens === "number" && !j.usage.estimated, `usage=${JSON.stringify(j.usage)}`);
+});
+
+// 2. multi-turn continuity: same user key, second turn references first
+await timed("chat.multiturn", async () => {
+  await post("/v1/chat/completions", { messages: [{ role: "user", content: "Remember the codename ZEBRA-42. Reply with just: ok" }], user: "e2e-multi" });
+  const r = await post("/v1/chat/completions", { messages: [{ role: "user", content: "What is the codename? Reply with just the codename." }], user: "e2e-multi" });
+  const j = await r.json();
+  check("chat.multiturn.recall", /ZEBRA-42/i.test(j.choices?.[0]?.message?.content ?? ""), `content=${JSON.stringify(j.choices?.[0]?.message?.content)?.slice(0, 120)}`);
+});
+
+// 3. streaming chat
+await timed("chat.stream", async () => {
+  const r = await post("/v1/chat/completions", { messages: [{ role: "user", content: "Count to 3." }], stream: true, stream_options: { include_usage: true }, user: "e2e-stream" });
+  check("chat.stream.status", r.status === 200 && (r.headers.get("content-type") ?? "").includes("text/event-stream"), `ct=${r.headers.get("content-type")}`);
+  const text = await r.text();
+  const chunks = text.split("\n\n").filter((l) => l.startsWith("data: {"));
+  check("chat.stream.chunks", chunks.length >= 2, `got ${chunks.length} chunks`);
+  check("chat.stream.done", text.includes("data: [DONE]"));
+  const hasUsage = chunks.some((c) => c.includes('"usage"'));
+  check("chat.stream.usage", hasUsage);
+});
+
+// 4. model switching in the shared process (flash is a different base uid)
+await timed("chat.modelswitch", async () => {
+  const r = await post("/v1/chat/completions", { model: "swe-2-flash-medium", messages: [{ role: "user", content: "Reply with exactly: flash-ok" }], user: "e2e-flash" });
+  const j = await r.json();
+  check("chat.modelswitch.status", r.status === 200, `got ${r.status}: ${JSON.stringify(j).slice(0, 200)}`);
+  check("chat.modelswitch.model", j.model === "swe-2-flash-medium");
+  check("chat.modelswitch.content", /flash-ok/i.test(j.choices?.[0]?.message?.content ?? ""), `content=${JSON.stringify(j.choices?.[0]?.message?.content)?.slice(0, 80)}`);
+});
+
+// 5. flattened variant decomposition: swe-2-1-high is NOT an ACP base entry —
+//    serving it requires base swe-2-1-medium + thought_level=high
+await timed("chat.flattened", async () => {
+  const r = await post("/v1/chat/completions", { model: "swe-2-1-high", messages: [{ role: "user", content: "Reply with exactly: flat-ok" }], user: "e2e-flat" });
+  const j = await r.json();
+  check("chat.flattened.status", r.status === 200, `got ${r.status}: ${JSON.stringify(j).slice(0, 250)}`);
+  check("chat.flattened.content", /flat-ok/i.test(j.choices?.[0]?.message?.content ?? ""), `content=${JSON.stringify(j.choices?.[0]?.message?.content)?.slice(0, 80)}`);
+});
+
+// 6. reasoning_effort param doesn't break generation
+await timed("chat.dims", async () => {
+  const r = await post("/v1/chat/completions", { model: "swe-2-1-medium", reasoning_effort: "low", messages: [{ role: "user", content: "Reply with exactly: dims-ok" }], user: "e2e-dims" });
+  const j = await r.json();
+  check("chat.dims.status", r.status === 200, `got ${r.status}: ${JSON.stringify(j).slice(0, 200)}`);
+  check("chat.dims.content", /dims-ok/i.test(j.choices?.[0]?.message?.content ?? ""), `content=${JSON.stringify(j.choices?.[0]?.message?.content)?.slice(0, 80)}`);
+});
+
+// 7. responses API non-stream + multi-turn chain
+await timed("responses.chain", async () => {
+  const r1 = await post("/v1/responses", { input: "Remember the word PINEAPPLE. Reply with just: ok", user: "e2e-resp" });
+  const j1 = await r1.json();
+  check("responses.shape", j1.object === "response" && j1.status === "completed", `got ${r1.status} ${JSON.stringify(j1).slice(0, 200)}`);
+  const r2 = await post("/v1/responses", { input: "What word did I ask you to remember? One word only.", previous_response_id: j1.id, user: "e2e-resp" });
+  const j2 = await r2.json();
+  check("responses.chain.recall", /pineapple/i.test(j2.output_text ?? ""), `out=${JSON.stringify(j2.output_text)?.slice(0, 120)}`);
+});
+
+// 8. responses streaming
+await timed("responses.stream", async () => {
+  const r = await post("/v1/responses", { input: "Say hello.", stream: true, user: "e2e-respstream" });
+  check("responses.stream.status", r.status === 200, `got ${r.status}`);
+  const text = await r.text();
+  check("responses.stream.created", text.includes("response.created"));
+  check("responses.stream.deltas", text.includes("response.output_text.delta"));
+  check("responses.stream.completed", text.includes("response.completed"));
+});
+
+// 9. catalog shape + supports_images enrichment
+await timed("catalog", async () => {
+  const r = await fetch(`${BASE}/v1/catalog`, { headers: H });
+  const j = await r.json();
+  check("catalog.status", r.status === 200 && j.count > 100, `count=${j.count}`);
+  const swe2 = j.data.find((m) => m.model === "swe-2-high");
+  check("catalog.supports_images", swe2?.supports_images === true, `got ${JSON.stringify(swe2?.supports_images)}`);
+  const flash = j.data.find((m) => m.model === "swe-2-flash-medium");
+  check("catalog.flash_noimg", flash?.supports_images === false, `got ${JSON.stringify(flash?.supports_images)}`);
+});
+
+// 10. models list
+await timed("models", async () => {
+  const r = await fetch(`${BASE}/v1/models`, { headers: H });
+  const j = await r.json();
+  check("models.shape", j.object === "list" && j.data.length > 100, `got ${j.data?.length}`);
+  const one = await fetch(`${BASE}/v1/models/swe-2-high`, { headers: H });
+  check("models.one", one.status === 200);
+  const missing = await fetch(`${BASE}/v1/models/not-a-model`, { headers: H });
+  check("models.404", missing.status === 404, `got ${missing.status}`);
+});
+
+// 11. files roundtrip
+await timed("files", async () => {
+  const up = await post("/v1/files", { file_data: Buffer.from("hello batch\n").toString("base64"), filename: "t.txt", purpose: "user_data" });
+  const f = await up.json();
+  check("files.upload", up.status === 200 && f.id?.startsWith("file-"), `got ${up.status}`);
+  const dl = await fetch(`${BASE}/v1/files/${f.id}/content`, { headers: H });
+  check("files.content", (await dl.text()) === "hello batch\n");
+  const del = await fetch(`${BASE}/v1/files/${f.id}`, { method: "DELETE", headers: H });
+  check("files.delete", del.status === 200);
+});
+
+// 12. moderation
+await timed("moderations", async () => {
+  const r = await post("/v1/moderations", { input: "hello there" });
+  const j = await r.json();
+  check("moderations.shape", Array.isArray(j.results) && typeof j.results[0]?.flagged === "boolean", `got ${r.status}: ${JSON.stringify(j).slice(0, 200)}`);
+});
+
+// 13. image generation
+await timed("images", async () => {
+  const r = await post("/v1/images/generations", { prompt: "a red circle on white", n: 1 });
+  const j = await r.json();
+  check("images.b64", typeof j.data?.[0]?.b64_json === "string" && Buffer.from(j.data[0].b64_json, "base64").toString().includes("<svg"), `got ${r.status}`);
+});
+
+// 14. assistants + threads + runs
+await timed("assistants", async () => {
+  const a = await (await post("/v1/assistants", { model: "swe-2-flash-medium", instructions: "Answer in one word." })).json();
+  check("assistants.create", a.id?.startsWith("asst_"), `got ${JSON.stringify(a).slice(0, 100)}`);
+  const t = await (await post("/v1/threads", { messages: [{ role: "user", content: "What is 2+2?" }] })).json();
+  const run = await (await post(`/v1/threads/${t.id}/runs`, { assistant_id: a.id })).json();
+  check("runs.create", run.id?.startsWith("run_"), `got ${JSON.stringify(run).slice(0, 100)}`);
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const cur = await (await fetch(`${BASE}/v1/threads/${t.id}/runs/${run.id}`, { headers: H })).json();
+    if (cur.status === "completed") {
+      const msgs = await (await fetch(`${BASE}/v1/threads/${t.id}/messages`, { headers: H })).json();
+      const reply = msgs.data.find((m) => m.role === "assistant");
+      check("runs.completed", true);
+      check("runs.answer", /4|four/i.test(reply?.content?.[0]?.text?.value ?? ""), `got ${JSON.stringify(reply?.content?.[0]?.text?.value)?.slice(0, 80)}`);
+      return;
+    }
+    if (cur.status === "failed") { check("runs.completed", false, `failed: ${JSON.stringify(cur.last_error).slice(0, 150)}`); return; }
+  }
+  check("runs.completed", false, "timed out waiting");
+});
+
+// 15. error shapes
+await timed("errors", async () => {
+  const r = await fetch(`${BASE}/v1/nonexistent`, { headers: H });
+  const j = await r.json();
+  check("errors.404shape", r.status === 404 && j.error?.type === "not_found", `got ${r.status} ${JSON.stringify(j).slice(0, 120)}`);
+  const bad = await fetch(`${BASE}/v1/chat/completions`, { method: "POST", headers: H, body: "not json{{" });
+  const bj = await bad.json().catch(() => null);
+  check("errors.badjson", bad.status === 400 && bj?.error != null, `got ${bad.status}: body=${JSON.stringify(bj)?.slice(0, 150) ?? "(unparseable)"}`);
+  const un = await post("/v1/chat/completions", { model: "zzz-no-such-model", messages: [{ role: "user", content: "hi" }] });
+  check("errors.model404", un.status === 404, `got ${un.status}`);
+  const audio = await post("/v1/audio/transcriptions", {});
+  check("errors.501", audio.status === 501, `got ${audio.status}`);
+});
+
+console.log("\n=== results ===");
+for (const r of results) console.log(r);
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);
