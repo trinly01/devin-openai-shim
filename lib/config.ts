@@ -85,7 +85,13 @@ import { buildRedactionTokens } from "./redact.ts";
 export const REDACT_TOKENS: string[] = /^(0|false|off)$/i.test(process.env.SHIM_REDACT ?? "")
   ? []
   : buildRedactionTokens([
-      os.userInfo().username,
+      // The bare username token is the collision-prone one: when the host
+      // account is a meaningful word (a brand, a name), every legitimate
+      // mention gets mangled — observed in production with username
+      // "ZyberLab" redacting the company name out of business summaries.
+      // Path tokens already embed the username, so the path-disclosure
+      // cases stay covered without it. SHIM_REDACT_USERNAME=off drops it.
+      ...(/^(0|false|off)$/i.test(process.env.SHIM_REDACT_USERNAME ?? "") ? [] : [os.userInfo().username]),
       os.homedir(),
       process.env.USERPROFILE,
       process.env.APPDATA,
