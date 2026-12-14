@@ -157,10 +157,11 @@ Defense-in-depth notes, honestly assessed:
   verified live (a benign "write praise about Trinm" came back with
   `[redacted]`). Cost: genuine user content containing those exact strings
   is mangled too — inherent to output filtering. Custom tokens via
-  `SHIM_REDACT_EXTRA`, disable with `SHIM_REDACT=off`. If the host username collides with legitimate
-  content (a brand or company name — observed in production), drop just the
-  bare-username token with `SHIM_REDACT_USERNAME=off`; path tokens still
-  cover the username's disclosure inside paths.
+  `SHIM_REDACT_EXTRA`, disable with `SHIM_REDACT=off`. The bare username is opt-in
+  (`SHIM_REDACT_USERNAME=on`) because collision cost is guaranteed when the
+  account name is a meaningful word — production evidence: `ZyberLab` ate the
+  company name out of business content — while path tokens already cover the
+  username's disclosure inside paths either way.
 - Client-side tool declarations (Directus `trigger-flow`, CMS writes) are
   authorized by the client token, not the shim — scope those tokens tightly.
 

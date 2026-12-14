@@ -85,13 +85,15 @@ import { buildRedactionTokens } from "./redact.ts";
 export const REDACT_TOKENS: string[] = /^(0|false|off)$/i.test(process.env.SHIM_REDACT ?? "")
   ? []
   : buildRedactionTokens([
-      // The bare username token is the collision-prone one: when the host
-      // account is a meaningful word (a brand, a name), every legitimate
-      // mention gets mangled — observed in production with username
-      // "ZyberLab" redacting the company name out of business summaries.
-      // Path tokens already embed the username, so the path-disclosure
-      // cases stay covered without it. SHIM_REDACT_USERNAME=off drops it.
-      ...(/^(0|false|off)$/i.test(process.env.SHIM_REDACT_USERNAME ?? "") ? [] : [os.userInfo().username]),
+      // The bare username token is OPT-IN: when the host account is a
+      // meaningful word (a brand, a name), every legitimate mention gets
+      // mangled — observed in production with username "ZyberLab" redacting
+      // the company name out of business summaries. Path tokens already
+      // embed the username, so path disclosure stays covered either way;
+      // what the bare token adds is thin OPSEC (standalone username
+      // mentions) at a guaranteed collision cost. SHIM_REDACT_USERNAME=on
+      // opts back in for hosts whose account name never collides.
+      ...(/^(1|true|on|yes)$/i.test(process.env.SHIM_REDACT_USERNAME ?? "") ? [os.userInfo().username] : []),
       os.homedir(),
       process.env.USERPROFILE,
       process.env.APPDATA,
