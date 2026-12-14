@@ -33,7 +33,7 @@ lib/
   config.js          all env parsing + permission-profile staging (imports exit on fatal misconfig)
   cli.js             binary resolution, spawn helper, CHILD_ENV, auth recovery
   models.js          PURE — thought levels, effort mapping, uid decomposition
-  tools.js           PURE — tool preamble, multi-call parse/validate, stream guard
+  tools.js           PURE — tool preamble, multi-call parse/validate, stream redactor
   convert.js         PURE — transcript flattening, post-hoc, usage mapping
   catalog.js         `devin models list` fetch/cache, request-model validation
   blocks.js          OpenAI content parts → ACP blocks (image fetch is the only I/O)
@@ -76,8 +76,9 @@ test/
    is a global flag preceding the subcommand; `ACP_BACKEND` must be stripped
    from child env.
 5. **Tool emulation contract** (`lib/tools.js`): never throws; hallucinated
-   names pass through but flag `malformed`; the stream guard may withhold
-   but never lose or alter content.
+   names pass through but flag `malformed`; the stream redactor drops only
+   COMPLETE well-formed emulation JSON (wherever it appears) and never
+   loses or alters other content.
 6. Errors always answer in the OpenAI error shape, including framework-level
    failures (that's why the JSON parser is lenient and catch-alls exist).
 

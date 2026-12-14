@@ -123,7 +123,7 @@ test("preamble: documents both single and parallel shapes", () => {
 
 test("preamble: forced choice names the function", () => {
   const p = toolsPreamble(TOOLS, { type: "function", function: { name: "get_weather" } });
-  assert.ok(p.includes('must call the function "get_weather"'));
+  assert.ok(p.includes('MUST call the function "get_weather"'));
 });
 
 // --- createStreamGuard -----------------------------------------------------
@@ -161,9 +161,12 @@ test("guard: json_object answers diverge fast and stream verbatim", () => {
 });
 
 test("guard: whitespace-prefixed tool JSON is still caught", () => {
+  // Leading whitespace is narration-class content and passes through —
+  // what matters is the emulation JSON itself never leaks.
   const json = `  \n{"tool_call": {"name": "a", "arguments": {}}}`;
   const out = drain([json]);
-  assert.equal(out.join(""), "");
+  assert.equal(out.join("").trim(), "");
+  assert.ok(!/"tool_calls?"/.test(out.join("")));
 });
 
 test("guard: truncated buffering flushes at finish — never lose text", () => {
@@ -175,4 +178,58 @@ test("guard: a field merely named tool_called is not suppressed", () => {
   const json = `{"tool_called": true}`;
   const out = drain([json.slice(0, 12), json.slice(12)]);
   assert.equal(out.join(""), json);
+});
+
+test("guard: narration BEFORE the call streams, the JSON never leaks", () => {
+  // The headline fix: the old prefix-only guard flipped to passthrough on
+  // narration and the emulation JSON then leaked verbatim.
+  const json = `{"tool_call": {"name": "get_weather", "arguments": {"city": "Paris"}}}`;
+  const out = drain(["Let me check.", "\n", json.slice(0, 20), json.slice(20)]);
+  const text = out.join("");
+  assert.equal(text, "Let me check.\n");
+  assert.ok(!/"tool_calls?"/.test(text));
+});
+
+test("guard: narration AFTER the call also passes through", () => {
+  const json = `{"tool_call": {"name": "a", "arguments": {}}}`;
+  const out = drain([json, " Done — called it."]);
+  assert.equal(out.join(""), " Done — called it.");
+});
+
+test("guard: chunk boundary inside the signature still detects", () => {
+  const json = `{"tool_call": {"name": "a", "arguments": {}}}`;
+  // split mid-key: '{"too' | 'l_call": ...'
+  const out = drain([json.slice(0, 5), json.slice(5, 11), json.slice(11)]);
+  assert.equal(out.join(""), "");
+});
+
+test("guard: whitespace inside the signature is tolerated", () => {
+  const json = `{  "tool_call" :  {"name": "a", "arguments": {}}}`;
+  const out = drain([json.slice(0, 9), json.slice(9)]);
+  assert.equal(out.join(""), "");
+});
+
+test("guard: braces inside argument strings don't end the hold early", () => {
+  const json = `{"tool_call": {"name": "a", "arguments": {"text": "use } and { freely"}}}`;
+  const out = drain([json.slice(0, 50), json.slice(50)]);
+  assert.equal(out.join(""), "");
+});
+
+test("guard: an unclosed candidate flushes verbatim at finish — never lose text", () => {
+  const partial = `{"tool_call": {"name": "a", "arguments": {`;
+  const out = drain([partial]);
+  assert.equal(out.join(""), partial);
+});
+
+test("guard: ordinary braces everywhere pass through untouched", () => {
+  const text = `Use {"a": {"b": 1}} and {} liberally.`;
+  const out = drain([text.slice(0, 12), text.slice(12)]);
+  assert.equal(out.join(""), text);
+});
+
+test("guard: two sequential calls are both suppressed", () => {
+  const j1 = `{"tool_call": {"name": "a", "arguments": {}}}`;
+  const j2 = `{"tool_call": {"name": "b", "arguments": {}}}`;
+  const out = drain([j1, " ", j2]);
+  assert.equal(out.join(""), " ");
 });

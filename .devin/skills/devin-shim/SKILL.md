@@ -106,17 +106,21 @@ and gotchas live there. Quick orientation:
   narration and failed attempts. Session key includes the mode — a
   conversation mixing tool and no-tool requests gets two parallel sessions.
 - Tool emulation contract (`lib/tools.js` — the primary client workload):
-  tools are prompt-injected; the model replies `{"tool_call":{...}}` (single)
-  or `{"tool_calls":[...]}` (parallel — both parse into index-corrected
-  OpenAI `tool_calls`). `generateOne` sends ONE corrective turn when the
-  reply has no tool JSON, malformed JSON, hallucinated names, wrong-type
-  arguments, or misses a forced `tool_choice` — the retry message names the
-  valid functions. In streams, a leak guard (`createStreamGuard`) withholds
-  output while it's still consistent with a tool-call prefix so raw emulation
-  JSON never reaches clients as content; ordinary/json_object output
-  diverges within a few chunks and streams verbatim. Known limitation:
-  narration BEFORE the JSON flips the guard to passthrough, so narrated
-  calls can still leak (the strict preamble + retry make it rare).
+  tools are prompt-injected with a few-shot example; the model replies
+  `{"tool_call":{...}}` (single) or `{"tool_calls":[...]}` (parallel — both
+  parse into index-corrected OpenAI `tool_calls`). `generateOne` sends ONE
+  corrective turn (logged as `[tools] corrective retry` on stderr — the
+  rate is the emulation health metric) when the reply has malformed JSON,
+  hallucinated names, wrong-type arguments, or misses a forced/required
+  `tool_choice` — or when a plain-text reply contains a botched-call
+  signature. A plain-text answer under `tool_choice:auto` is legitimate and
+  does NOT retry (the retry can't improve it). In streams, the scanning
+  redactor (`createStreamGuard`) drops COMPLETE emulation JSON wherever it
+  appears — even after narration — while narration itself passes through
+  as legitimate content; unclosed candidates flush verbatim at stream end
+  (never silently lose content). First-attempt compliance is high by
+  design: zero retries across the full e2e suite.
+
 - **Multi-round tool loops depend on delta forwarding** (`lib/convert.js`
   `deltaMessages`): sessions with history forward everything AFTER the last
   assistant message — tool results and new user input. Forwarding only the

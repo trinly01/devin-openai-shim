@@ -194,7 +194,7 @@ whether the full or free-only view was served; unauthenticated
 | `max_tokens` / `max_completion_tokens` | ⚠️ post-hoc truncation (~4 chars/token) |
 | `stream_options.include_usage` | ✅ emits usage chunk before `[DONE]` |
 | `response_format: json_object` | ✅ prompt-enforced + JSON-only reply |
-| `tools` / `tool_choice` | ⚠️ **emulated** — described in prompt, model replies `{"tool_call":{...}}` or a `{"tool_calls":[...]}` parallel array → mapped to OpenAI `tool_calls` (index-corrected). Object form `{"type":"function",...}` forces that function. Multi-round loops work: `tool` results are paired back to their call ids and forwarded to the session. Broken/hallucinated/off-spec calls trigger ONE corrective turn that names the valid functions. In streams, output consistent with a tool-call prefix is withheld so raw emulation JSON never leaks as content |
+| `tools` / `tool_choice` | ⚠️ **emulated** — described in prompt, model replies `{"tool_call":{...}}` or a `{"tool_calls":[...]}` parallel array → mapped to OpenAI `tool_calls` (index-corrected). Object form `{"type":"function",...}` forces that function. Multi-round loops work: `tool` results are paired back to their call ids and forwarded to the session. Broken/hallucinated/off-spec calls trigger ONE corrective turn that names the valid functions. In streams, a scanning redactor drops emulation JSON wherever it appears (even after narration) while narration itself streams as legitimate content |
 | `functions` / `function_call` (legacy) | ✅ normalized to `tools` / `tool_choice` |
 | CORS | ✅ `Access-Control-Allow-Origin: *` + `OPTIONS` preflight |
 | SSE heartbeat | ✅ `: hb` comment every 15 s during generation |
