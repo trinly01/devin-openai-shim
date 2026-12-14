@@ -135,3 +135,9 @@ test/
   type, lazily. Verified: harnesses are conversational with memory (they are
   not one-shot), follow instructions, and stream normally.
 - `test-image.ts` referenced in older notes does not exist — stale IDE tab.
+- Streaming redaction holdbacks must be DYNAMIC (longest suffix of pending
+  that is a token prefix), never fixed-length: a token straddling the emit
+  boundary fragment-leaks under any fixed holdback — fragments reassemble
+  downstream into the full secret. Observed in production: redaction worked
+  without tools declared and leaked with them, purely because chunking
+  differed. `redact.test.ts` sweeps every emit-boundary offset exhaustively.

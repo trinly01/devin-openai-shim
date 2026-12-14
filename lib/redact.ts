@@ -49,20 +49,48 @@ export function redactText(text: string, tokens: string[]): string {
 
 /**
  * Streaming redactor: sensitive strings can straddle chunk boundaries, so
- * the redactor holds back a tail the length of the longest token and only
- * emits text once it's provably token-free. flush() at stream end releases
- * the tail. Tokens never change mid-stream in practice.
+ * emission must be holdback-based. The holdback is DYNAMIC — the longest
+ * suffix of pending that is a proper prefix of any token variant — because
+ * that suffix is the only text that can still grow into a token; everything
+ * before it is provably token-free (complete tokens inside the emission are
+ * rewritten by redactText, and no token can cross the boundary).
+ *
+ * A fixed-length holdback is NOT sufficient — it was the production leak:
+ * a token straddling the emit boundary left a fragment in the emitted text
+ * (no complete match for redactText) while the remainder flushed later,
+ * and the fragments reassembled downstream into the full secret. Observed
+ * live: contiguous "Trinm" in client output despite per-chunk redaction
+ * working correctly. flush() at stream end redacts and releases the tail.
  */
 export function createStreamRedactor(tokens: string[]): { push(chunk: string): string; flush(): string } {
   if (!tokens.length) return { push: (c) => c, flush: () => "" };
-  const holdback = Math.max(...tokens.map((t) => t.length)) + 2;
+  // Lowercased slash-variant vocabulary, computed once: tokens leak in both
+  // Windows and Unix slash directions and matching is case-insensitive.
+  const variants = [...new Set(
+    tokens.flatMap((t) => [t, t.replace(/\\/g, "/"), t.replace(/\//g, "\\")]),
+  )].map((v) => v.toLowerCase());
   let pending = "";
+
+  // Length of the longest suffix of `text` that is a proper prefix of some
+  // token variant — i.e. text that could still grow into a full token.
+  function inProgressLen(text: string): number {
+    const lower = text.toLowerCase();
+    let best = 0;
+    for (const v of variants) {
+      const maxLen = Math.min(v.length - 1, text.length);
+      for (let len = maxLen; len > best; len--) {
+        if (lower.endsWith(v.slice(0, len))) { best = len; break; }
+      }
+    }
+    return best;
+  }
+
   return {
     push(chunk: string): string {
       pending += chunk;
-      if (pending.length <= holdback) return "";
-      const emit = pending.slice(0, pending.length - holdback);
-      pending = pending.slice(pending.length - holdback);
+      const hb = inProgressLen(pending);
+      const emit = pending.slice(0, pending.length - hb);
+      pending = pending.slice(pending.length - hb);
       return redactText(emit, tokens);
     },
     flush(): string {
