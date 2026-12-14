@@ -16,7 +16,7 @@ import type { CancelHandle, ChunkHandler } from "./acp.ts";
 import { applyPostHoc, deltaMessages, estimateTokens, flattenMessages } from "./convert.ts";
 import { messagesToBlocks } from "./blocks.ts";
 import { authRemedy, isAuthError } from "./cli.ts";
-import { ACP_MODE, ACP_TOOLS_MODE, DEVIN_MODEL, TRANSPORT } from "./config.ts";
+import { ACP_MODE, ACP_TOOLS_MODE, DEVIN_MODEL, PRIVACY_PREAMBLE, TRANSPORT } from "./config.ts";
 
 /**
  * The core conversation driver: prompts the ACP session keyed by the
@@ -160,6 +160,12 @@ export async function generateOne(body: ChatBody, onChunk?: ChunkHandler | null,
     const js = body.response_format.json_schema ?? {};
     msgs.unshift({ role: "system", content: `Respond with a single JSON object that validates against this JSON Schema. No prose, no markdown fences.\nSchema: ${JSON.stringify(js.schema ?? js)}` });
   }
+  // Privacy contract lands at position 0 (unshifted last). It is part of the
+  // primed transcript, so a fresh session carries it in context for the whole
+  // conversation — delta forwarding on later turns never re-sends it because
+  // it sits before the first assistant message. SOFT control: the permission
+  // profile is the enforcement layer, this only steers voluntary disclosure.
+  if (PRIVACY_PREAMBLE) msgs.unshift({ role: "system", content: PRIVACY_PREAMBLE });
   // Client-declared tools mean the client executes calls itself — switch the
   // session to the toolless persona so the agent emits tool_call JSON instead
   // of narrating and attempting the action with its own tools.

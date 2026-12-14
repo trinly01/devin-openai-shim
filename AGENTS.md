@@ -81,8 +81,11 @@ test/
    which are exfiltrable through plain chat (canary-verified). `headless`
    denies all local machine access (fs tools, Read/Write scopes, MCP —
    user-level mcp_config.json carries personal accounts) and keeps only web
-   research tools. The ACP layer additionally refuses every agent→client
-   request. `test/unit/security.test.ts` asserts these contracts — if you
+   research tools. Context disclosure is mitigated (not eliminated) by a
+   username-free workspace default (ProgramData, not temp) and the
+   PRIVACY_PREAMBLE soft layer primed into fresh sessions — both verified
+   against direct and social-engineered probes. The ACP layer additionally
+   refuses every agent→client request. `test/unit/security.test.ts` asserts these contracts — if you
    change the profiles intentionally, change the test intentionally.
 4. **ACP protocol** (verified v3000.17.16): never `session/new` before
    `initialize` resolves; never proactively `authenticate` (headless browser
@@ -107,5 +110,11 @@ test/
   disposable copy staged under `.data/`, never the repo's pristine profiles.
 - `session/set_config_option` order matters: model first (thought/speed
   options are model-dependent), then thought, speed, mode.
+- Fetch() deny patterns follow WHATWG URLPattern semantics — verified live:
+  a pattern without `:*` matches only the protocol's default port, wildcards
+  NEVER match inside IP literals (`127.*` is dead text), and numeric-IP
+  trickery canonicalizes onto exact-IP rules. `security.test.ts` pins this.
+- The CLI log line `Permission decision for tool X: auto-decided ...` is the
+  ground truth for whether a rule actually fired — use it when verifying.
 - `/v1/catalog` is intentionally public but shows free tiers only without a key.
 - `test-image.ts` referenced in older notes does not exist — stale IDE tab.

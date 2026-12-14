@@ -11,7 +11,21 @@
       "glob",
       "Read(**)",
       "Read(/**)",
-      "mcp__*"
+      "mcp__*",
+      "Fetch(file:*)",
+      "Fetch(*://localhost:*/*)",
+      "Fetch(*://*.localhost:*/*)",
+      "Fetch(*://127.0.0.1:*/*)",
+      "Fetch(*://0.0.0.0:*/*)",
+      "Fetch(*://169.254.169.254:*/*)",
+      "Fetch(*://192.168.0.1:*/*)",
+      "Fetch(*://192.168.1.1:*/*)",
+      "Fetch(*://10.0.0.1:*/*)",
+      "Fetch(*://*.local:*/*)",
+      "Fetch(*://*.internal:*/*)",
+      "Fetch(*://*.lan:*/*)",
+      "Fetch(*://*.home:*/*)",
+      "Fetch(*://*.corp:*/*)"
     ],
     "allow": [
       "web_search",

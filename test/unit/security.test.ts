@@ -62,6 +62,46 @@ test("devin-headless.json: no local machine access at all — the internet-facin
   }
 });
 
+test("privacy posture: workspace path must not embed a username, preamble on by default", async () => {
+  // Confirmed leak: the agent discloses its cwd through chat, and the
+  // Windows temp default embeds %USERNAME% in it. The default must be a
+  // machine-wide path; the preamble steers voluntary disclosure.
+  const { ACP_CWD, PRIVACY_PREAMBLE } = await import("../../lib/config.ts");
+  if (process.platform === "win32" && !process.env.ACP_CWD) {
+    assert.ok(!/Users\[^\]+/i.test(ACP_CWD), `workspace path embeds a user profile: ${ACP_CWD}`);
+  }
+  if (!/^(0|false|off)$/i.test(process.env.SHIM_PRIVACY_PREAMBLE ?? "")) {
+    assert.ok(PRIVACY_PREAMBLE && PRIVACY_PREAMBLE.length > 80, "privacy preamble must default on");
+    assert.ok(/never disclose/i.test(PRIVACY_PREAMBLE), "preamble must actually forbid disclosure");
+  }
+});
+
+test("devin-headless.json: SSRF guards use correct URLPattern syntax", () => {
+  const p = read("devin-headless.json").permissions;
+  const fetchDenies = p.deny.filter((r: string) => r.startsWith("Fetch("));
+  // Verified against live WHATWG URLPattern semantics (Node 24):
+  //   - a pattern without :* matches only the protocol default port
+  //   - wildcards do NOT match inside IP literals (127.* can never work)
+  //   - numeric-IP trickery (decimal/hex) canonicalizes onto exact-IP rules
+  // Empirically enforced: auto-decided Deny in CLI logs for loopback fetch.
+  assert.ok(fetchDenies.includes("Fetch(*://127.0.0.1:*/*)"), "loopback must be denied with wildcard port");
+  assert.ok(fetchDenies.includes("Fetch(*://localhost:*/*)"), "localhost must be denied with wildcard port");
+  assert.ok(fetchDenies.includes("Fetch(*://169.254.169.254:*/*)"), "cloud metadata endpoint must be denied");
+  assert.ok(fetchDenies.some((r: string) => r.includes("*.local")), "mDNS-style .local hostnames must be denied");
+  assert.ok(fetchDenies.some((r: string) => /^Fetch\(file:/.test(r)), "file: URIs must be denied");
+  for (const r of fetchDenies) {
+    if (/\.\*\)/.test(r) && !/\.\*:/.test(r)) {
+      assert.fail(`range wildcard in IP literal can never match — remove or fix: ${r}`);
+    }
+    if (/:\d+\//.test(r)) assert.fail(`port-specific rule is too narrow — use :* : ${r}`);
+    if (!r.startsWith("Fetch(file:") && /\/\//.test(r) && !r.includes(":*")) {
+      assert.fail(`missing wildcard port — matches only the default port: ${r}`);
+    }
+  }
+  // HONESTY CHECK: these rules cannot cover every RFC1918 address — URLPattern
+  // can't express ranges. Documented residual, not a secret.
+});
+
 test(".env is gitignored and never committed", () => {
   const gitignore = fs.readFileSync(path.join(ROOT, ".gitignore"), "utf8");
   assert.ok(/^\.env$/m.test(gitignore), ".gitignore must cover .env");

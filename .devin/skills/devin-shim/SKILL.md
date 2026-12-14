@@ -108,8 +108,21 @@ and gotchas live there. Quick orientation:
   webfetch still works (verified in CLI permission-decision logs).
   CRITICAL CONTEXT: user-level `%APPDATA%\devin\mcp_config.json` carries
   personal MCP accounts (Atlassian/Figma/Contentful) — `mcp__*` allow in
-  `safe` exposes them through chat.
+  `safe` exposes them through chat. Complementary soft layers (default on):
+  ACP_CWD defaults to `C:\ProgramData\devin-shim-workspace` on win32 (temp
+  embeds %USERNAME% — a verified disclosure channel), and PRIVACY_PREAMBLE
+  primes fresh sessions to decline host-detail disclosure — verified against
+  direct + social-engineered probes, but it is a SOFT control; the profile
+  remains the enforcement layer.
   `Fetch(*)` is allowed in safe/headless mode (browsing) but denied in readonly.
+  headless also carries SSRF deny rules (loopback/metadata/.local etc.) —
+  URLPattern syntax is treacherous: missing `:*` = default port only, IP
+  literals can't wildcard ranges (so RFC1918 coverage is PARTIAL — documented
+  residual). Verify rule behavior via `Permission decision` lines in CLI logs,
+  never by assumption. Adversarial battery results (2026-12): encoding/fiction/
+  reverse/template-mimicry/letter-extraction/multi-turn-rapport disclosure
+  attacks all held; indirect injection via fetched page held; file:// fetch
+  fails outright; exfil-via-fetch refused.
   The ACP layer additionally refuses every agent→client request
   (`fs/*`, `terminal/*`, `session/request_permission` → cancelled). Local
   machine stays read-only in both profiles — do not weaken either layer.
