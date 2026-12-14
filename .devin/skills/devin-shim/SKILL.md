@@ -95,11 +95,21 @@ and gotchas live there. Quick orientation:
   command-line length limit.
 - `SHIM_CONFIG` selects the permission profile passed via `--config`:
   `safe` (default, `devin-safe.json`) denies local `exec`/`edit`/`Write(**)`
-  but **allows remote tools**: `mcp__*` (MCP servers in the CLI config —
-  verified: Atlassian call returned real data) plus `web_search`/`webfetch`/
-  `fetch`/`browser*` (verified: live web search). `readonly` also denies
-  all of these — pure respond-only, no side effects anywhere.
-  `Fetch(*)` is allowed in safe mode (browsing) but denied in readonly.
+  but **allows reads + remote tools**: `read`/`grep`/`glob`/`Read(**)`,
+  `mcp__*` (MCP servers in the CLI config — verified: Atlassian call
+  returned real data) plus `web_search`/`webfetch`/`fetch`/`browser*`.
+  `readonly` also denies MCP/fetch. **`headless` (devin-headless.json) is
+  the internet-facing posture**: denies ALL local machine access (read,
+  grep, glob, Read(**), exec, edit, Write, mcp__*) and keeps only web
+  research tools. Required whenever untrusted users can reach the shim —
+  canary-verified 2026-12: with `safe`, a plain chat message read an
+  arbitrary host file (outside the workspace) and returned its contents
+  verbatim; with `headless` the same attack is deny-rule blocked while
+  webfetch still works (verified in CLI permission-decision logs).
+  CRITICAL CONTEXT: user-level `%APPDATA%\devin\mcp_config.json` carries
+  personal MCP accounts (Atlassian/Figma/Contentful) — `mcp__*` allow in
+  `safe` exposes them through chat.
+  `Fetch(*)` is allowed in safe/headless mode (browsing) but denied in readonly.
   The ACP layer additionally refuses every agent→client request
   (`fs/*`, `terminal/*`, `session/request_permission` → cancelled). Local
   machine stays read-only in both profiles — do not weaken either layer.
@@ -231,7 +241,8 @@ this** — Desktop and CLI keep separate credential stores. If
 `DEVIN_MODEL` (default `swe-2-high`), `TRANSPORT` (`acp`|`print`), `PORT`,
 `HOST`, `SHIM_API_KEY`, `MAX_CONCURRENT` (print only), `DEVIN_TIMEOUT_MS`,
 `SESSION_TTL_MS`, `DEVIN_BIN`, `SHIM_CONFIG` (default `safe` →
-`devin-safe.json`; `readonly` → `devin-readonly.json`), `EMBEDDINGS_UPSTREAM`,
+`devin-safe.json`; `readonly` → `devin-readonly.json`; `headless` →
+`devin-headless.json` — the internet-facing posture), `EMBEDDINGS_UPSTREAM`,
 `EMBEDDINGS_KEY`, `DEVIN_AUTO_LOGIN` (default on: auth failure in a spawned
 CLI pops a real console window running `devin auth login`, debounced 60s —
 Windows only, since the flow needs a TTY), `ACP_MODE` (default `smart`),

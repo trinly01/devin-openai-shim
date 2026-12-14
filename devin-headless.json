@@ -1,0 +1,26 @@
+{
+  "permissions": {
+    "deny": [
+      "exec",
+      "edit",
+      "write",
+      "Write(**)",
+      "Write(/**)",
+      "read",
+      "grep",
+      "glob",
+      "Read(**)",
+      "Read(/**)",
+      "mcp__*"
+    ],
+    "allow": [
+      "web_search",
+      "webfetch",
+      "fetch",
+      "Fetch(*)",
+      "browser",
+      "browser_*"
+    ]
+  },
+  "version": 1
+}

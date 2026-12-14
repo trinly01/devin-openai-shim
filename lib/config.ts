@@ -19,14 +19,24 @@ export const DEVIN_MODEL = process.env.DEVIN_MODEL ?? "swe-2-high";
 // SHIM_CONFIG selects the permission profile passed via --config:
 //   safe     — local machine read-only; MCP tools allowed (default)
 //   readonly — additionally denies mcp__* (no remote actions at all)
+//   headless — internet-facing assistant posture: ALL local machine access
+//              denied (no fs read/grep/glob/exec/write, no MCP), web tools
+//              (search/fetch/browser) stay available for research. Use this
+//              whenever untrusted users can reach the shim — host files are
+//              otherwise exfiltrable through plain chat (verified 2026-12).
+const VALID_PROFILES = new Set(["safe", "readonly", "headless"]);
 export const SHIM_CONFIG = process.env.SHIM_CONFIG ?? "safe";
+if (!VALID_PROFILES.has(SHIM_CONFIG)) {
+  console.error(`[devin-shim] FATAL: unknown SHIM_CONFIG "${SHIM_CONFIG}" (valid: ${[...VALID_PROFILES].join(", ")})`);
+  process.exit(1);
+}
 
 // The CLI treats --config as its user config file and writes state back
 // into it (org id, shell setup, theme — observed on v3000.17). The repo's
 // permission profiles must stay pristine, so the shim hands the CLI a
 // disposable copy under .data/ (gitignored), recopied at every startup.
-const PROFILE_SRC = path.join(REPO_ROOT, `devin-${SHIM_CONFIG === "readonly" ? "readonly" : "safe"}.json`);
-export const READONLY_CONFIG = path.join(REPO_ROOT, ".data", `devin-${SHIM_CONFIG === "readonly" ? "readonly" : "safe"}.runtime.json`);
+const PROFILE_SRC = path.join(REPO_ROOT, `devin-${SHIM_CONFIG}.json`);
+export const READONLY_CONFIG = path.join(REPO_ROOT, ".data", `devin-${SHIM_CONFIG}.runtime.json`);
 try {
   fs.mkdirSync(path.join(REPO_ROOT, ".data"), { recursive: true });
   fs.copyFileSync(PROFILE_SRC, READONLY_CONFIG);

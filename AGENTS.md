@@ -75,10 +75,15 @@ test/
    milliseconds. Keep them pure.
 2. **Spawning**: only `lib/acp.ts` and `lib/print.ts` spawn processes.
    Only `routes/` touches HTTP. Routes never import each other.
-3. **Security**: the machine stays read-only. `devin-safe.json` denies
-   `exec`/`edit`/`Write(**)` and the ACP layer refuses every agent→client
-   request. `test/unit/security.test.ts` asserts this — if you change the
-   profiles intentionally, change the test intentionally.
+3. **Security**: the machine stays read-only in every profile, and
+   internet-facing deployments must use `SHIM_CONFIG=headless`
+   (`devin-headless.json`) — `safe`/`readonly` still allow host file reads,
+   which are exfiltrable through plain chat (canary-verified). `headless`
+   denies all local machine access (fs tools, Read/Write scopes, MCP —
+   user-level mcp_config.json carries personal accounts) and keeps only web
+   research tools. The ACP layer additionally refuses every agent→client
+   request. `test/unit/security.test.ts` asserts these contracts — if you
+   change the profiles intentionally, change the test intentionally.
 4. **ACP protocol** (verified v3000.17.16): never `session/new` before
    `initialize` resolves; never proactively `authenticate` (headless browser
    flow hangs); `session/cancel` is a notification, not a request; `--config`

@@ -68,6 +68,46 @@ CLI's own suffix vocabulary (the same decomposition the CLI applies to
 `--model` at spawn). Rare uids that don't decompose (exotic fusion combos)
 fall back to a dedicated `--model` process each.
 
+## Security — read this before exposing the shim
+
+**The agent behind the shim is a coding agent running on your machine.** What
+it can reach depends entirely on the permission profile (`SHIM_CONFIG`):
+
+| profile | local files | shell/edits | MCP servers | web research |
+|---|---|---|---|---|
+| `safe` (default) | **readable** | denied | allowed | allowed |
+| `readonly` | **readable** | denied | denied | mostly denied |
+| `headless` | **denied** | denied | denied | **allowed** |
+
+The `safe`/`readonly` profiles prevent *modification* but not *reading* — and
+reads are exfiltrable through plain conversation. Verified 2026-12: a single
+chat message asking the agent to read a file outside its workspace returned
+the file's exact contents. Everything your user account can read is in scope:
+this repo's `.env` (the shim's own API keys), `%APPDATA%\devin\credentials.toml`,
+SSH keys, documents. Additionally, `safe` allows `mcp__*` — and the CLI loads
+your user-level `mcp_config.json` (Atlassian/Figma/Contentful/...), so those
+personal accounts are reachable through chat too.
+
+**Use `SHIM_CONFIG=headless` whenever anyone you don't fully trust can send
+requests** — tunnel deployments, shared Directus/OpenClaw instances, customer
+users. It denies every local capability (filesystem tools, shell, edits, MCP)
+while keeping web search/fetch/browser for research. Canary-verified: the same
+file-reading attack is blocked by deny rules; web fetch still works.
+
+Defense-in-depth notes, honestly assessed:
+
+- The permission profile is the enforcement layer — the CLI checks it on every
+  tool call. It is not a sandbox: a CLI vulnerability or a rule-parser edge
+  case is the residual risk. For high-value hosts, run the shim inside a
+  VM/container with no sensitive material instead.
+- Prompt-level instructions ("don't read files") are not a control — the agent
+  will happily narrate its own boundaries and how to cross them.
+- Web tools remain an egress channel in `headless` — a prompt-injected agent
+  could fetch attacker-controlled URLs. That's inherent to allowing research;
+  the injected agent just can't reach local secrets anymore.
+- Client-side tool declarations (Directus `trigger-flow`, CMS writes) are
+  authorized by the client token, not the shim — scope those tokens tightly.
+
 ## Run
 
 ```bash
@@ -236,7 +276,7 @@ and `/v1/images/serve/*` (unguessable IDs for generated images).
 | `ACP_MODE` | `smart` | Agent persona. `smart` exposes tools incl. MCP; `ask` = Q&A-only (no tools); `accept-edits`/`plan`/`bypass` = coding modes |
 | `ACP_TOOLS_MODE` | `ask` | Persona for requests that declare client-side function tools (OpenClaw, Directus AI, agent frameworks). Those clients execute the calls themselves — `ask` strips the agent's own tools so it emits `tool_calls` instead of narrating and attempting the action itself. `smart` keeps them |
 | `ACP_CWD` | `%TEMP%/devin-shim-workspace` | Workspace root given to sessions. Neutral default so the agent doesn't greet "in &lt;repo&gt;" |
-| `SHIM_CONFIG` | `safe` | Permission profile: `safe` = local read-only + remote tools allowed (MCP, web_search, fetch/browse); `readonly` = denies those too |
+| `SHIM_CONFIG` | `safe` | Permission profile: `safe` = local read-only + remote tools (MCP, web); `readonly` = denies those too; **`headless` = internet-facing — all local machine access denied, web research stays. Use `headless` whenever untrusted users can reach the shim** |
 | `DEVIN_AUTO_LOGIN` | `1` | On `Not logged in`, pop a console window running `devin auth login` (Windows only; debounced 60 s). `0` = plain errors |
 
 ## Token & cost optimization

@@ -29,7 +29,7 @@ test("devin-safe.json: local machine stays read-only", () => {
 test("devin-safe.json: remote tools are allowed (MCP/web) — the safe/readonly split", () => {
   const p = read("devin-safe.json").permissions;
   assert.ok(p.allow.includes("mcp__*"), "safe profile should allow MCP tools");
-  assert.ok(p.allow.includes("read"), "read must stay allowed — image input depends on it");
+  assert.ok(p.allow.includes("read"), "safe keeps reads — it is the local-dev profile, not the internet-facing one");
 });
 
 test("devin-readonly.json: additionally denies remote tools", () => {
@@ -37,6 +37,29 @@ test("devin-readonly.json: additionally denies remote tools", () => {
   assert.ok(p.deny.includes("mcp__*"), "readonly must deny MCP");
   assert.ok(p.deny.some((r: string) => /^Fetch\(/.test(r)), "readonly must deny fetch");
   assert.ok(!p.allow.includes("mcp__*"), "readonly must not allow MCP");
+});
+
+test("devin-headless.json: no local machine access at all — the internet-facing contract", () => {
+  const p = read("devin-headless.json").permissions;
+  // Every local-capability vector must be explicitly denied. This profile is
+  // the answer to a verified exfiltration: a plain chat message could read
+  // arbitrary host files (canary-tested 2026-12) because reads were allowed.
+  for (const tool of ["exec", "edit", "read", "grep", "glob"]) {
+    assert.ok(p.deny.includes(tool), `${tool} must be denied`);
+  }
+  assert.ok(p.deny.some((r: string) => /^Write\(/.test(r)), "Write must be denied");
+  assert.ok(p.deny.some((r: string) => /^Read\(/.test(r)), "Read scope must be denied");
+  assert.ok(p.deny.includes("mcp__*"), "MCP must be denied — user-level mcp_config.json carries personal accounts (atlassian/figma/contentful)");
+  // Web research is the one capability that stays — the documented purpose
+  // of the profile. If these rules are no-ops the agent loses nothing local,
+  // so the failure mode is safe.
+  assert.ok(p.allow.some((r: string) => /web|fetch|browser/i.test(r)), "web research tools must stay allowed");
+  // Nothing in the allow list may re-open any local capability.
+  for (const rule of p.allow) {
+    assert.ok(!/^(exec|edit|write|read|grep|glob)/i.test(rule), `allow rule reopens local access: ${rule}`);
+    assert.ok(!/^(Read|Write)\(/.test(rule), `allow rule reopens fs scope: ${rule}`);
+    assert.ok(!/^mcp__/.test(rule), `allow rule reopens MCP: ${rule}`);
+  }
 });
 
 test(".env is gitignored and never committed", () => {
