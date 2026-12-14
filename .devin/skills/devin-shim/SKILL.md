@@ -33,6 +33,21 @@ the agent's native web tools; `file_search`/`code_interpreter`/
 equivalent under read-only policy — `code_interpreter`/`local_shell` would
 need exec).
 
+## Repo structure (read this before editing)
+
+The codebase is modular since v0.4 — `server.js` is ONLY the thin entry
+(~170 lines: fastify instance, auth/CORS/access hooks, route registration).
+**`AGENTS.md` is the authoritative repo map** — architecture, invariants,
+and gotchas live there. Quick orientation:
+
+- Behavior changes to generation/session logic → `lib/generate.js`, `lib/acp.js`, `lib/sessions.js`
+- Tool-calling emulation (the primary client workload) → `lib/tools.js` (PURE — unit-test it)
+- Model decomposition/thought levels → `lib/models.js` (PURE)
+- Endpoint behavior → `routes/<family>.js` (thin adapters only)
+- Tests: `npm test` = fast tier (unit + integration against `test/fake-cli.mjs`,
+  zero tokens, seconds); `npm run test:e2e` = live tier. Always run the fast
+  tier before and after editing; run e2e for anything touching the wire.
+
 ## How it works
 
 - Default transport is `devin acp` (`TRANSPORT=acp`): **one shared long-lived
@@ -90,10 +105,24 @@ need exec).
   clients execute calls themselves, so the agent's own tools would only cause
   narration and failed attempts. Session key includes the mode — a
   conversation mixing tool and no-tool requests gets two parallel sessions.
-- Emulations to know before debugging: `tools` are prompt-injected and parsed
-  from a `{"tool_call":{...}}` reply; when tools are declared but no call is
-  emitted, `generateOne` sends ONE corrective turn in the same session;
-  `stop`/`max_tokens` truncate post-hoc;
+- Tool emulation contract (`lib/tools.js` — the primary client workload):
+  tools are prompt-injected; the model replies `{"tool_call":{...}}` (single)
+  or `{"tool_calls":[...]}` (parallel — both parse into index-corrected
+  OpenAI `tool_calls`). `generateOne` sends ONE corrective turn when the
+  reply has no tool JSON, malformed JSON, hallucinated names, wrong-type
+  arguments, or misses a forced `tool_choice` — the retry message names the
+  valid functions. In streams, a leak guard (`createStreamGuard`) withholds
+  output while it's still consistent with a tool-call prefix so raw emulation
+  JSON never reaches clients as content; ordinary/json_object output
+  diverges within a few chunks and streams verbatim. Known limitation:
+  narration BEFORE the JSON flips the guard to passthrough, so narrated
+  calls can still leak (the strict preamble + retry make it rare).
+- **Multi-round tool loops depend on delta forwarding** (`lib/convert.js`
+  `deltaMessages`): sessions with history forward everything AFTER the last
+  assistant message — tool results and new user input. Forwarding only the
+  last user message silently drops tool results and the model re-calls
+  blindly (this bug existed until v0.4 — e2e `tools.multiround` guards it).
+- Other emulations: `stop`/`max_tokens` truncate post-hoc;
   `usage` is **real** on `acp` — `session/prompt` returns
   `inputTokens`/`outputTokens`/`totalTokens`/`cachedReadTokens` (surfaced
   incl. `prompt_tokens_details.cached_tokens`); `print` falls back to
@@ -124,7 +153,8 @@ need exec).
 ```bash
 npm install
 npm start                                # http://127.0.0.1:8787
-node test-e2e.mjs                        # full smoke suite (41 checks, free-tier models only)
+npm test                                   # fast tier: unit + integration, seconds, zero tokens
+npm run test:e2e                           # live tier (server must be running): 50+ endpoint checks
 K=$(sed -n 's/^SHIM_API_KEY_MAIN=//p' .env | tr -d '\r')   # key from .env
 curl http://127.0.0.1:8787/health -H "Authorization: Bearer $K"   # smoke test
 curl http://127.0.0.1:8787/v1/chat/completions \

@@ -184,6 +184,84 @@ await timed("errors", async () => {
   check("errors.501", audio.status === 501, `got ${audio.status}`);
 });
 
+// 16. tool calling — the primary client workload (OpenClaw/Directus).
+//     Model is asked for weather in a way that strongly implies the tool.
+const WEATHER_TOOLS = [{
+  type: "function",
+  function: {
+    name: "get_weather",
+    description: "Get the current weather for a city",
+    parameters: { type: "object", properties: { city: { type: "string", description: "city name" } }, required: ["city"] },
+  },
+}];
+const FORCE_WEATHER = "Use the get_weather tool to find out the weather in Paris. Do not answer from your own knowledge.";
+
+await timed("tools.basic", async () => {
+  const r = await post("/v1/chat/completions", {
+    messages: [{ role: "user", content: FORCE_WEATHER }],
+    tools: WEATHER_TOOLS, tool_choice: "required", user: "e2e-tools1",
+  });
+  const j = await r.json();
+  const msg = j.choices?.[0]?.message ?? {};
+  const call = msg.tool_calls?.[0];
+  check("tools.basic.status", r.status === 200, `got ${r.status}`);
+  check("tools.basic.finish", j.choices?.[0]?.finish_reason === "tool_calls", `finish=${j.choices?.[0]?.finish_reason} content=${JSON.stringify(msg.content)?.slice(0, 100)}`);
+  check("tools.basic.name", call?.function?.name === "get_weather", `name=${call?.function?.name}`);
+  const args = JSON.parse(call?.function?.arguments ?? "{}");
+  check("tools.basic.args", /paris/i.test(args.city ?? ""), `args=${call?.function?.arguments}`);
+  check("tools.basic.shape", typeof call?.id === "string" && call.type === "function" && call.index === 0, `call shape=${JSON.stringify(call)?.slice(0, 120)}`);
+});
+
+// 17. multi-round tool loop: result fed back with pairing ids, model answers
+await timed("tools.multiround", async () => {
+  const first = await post("/v1/chat/completions", {
+    messages: [{ role: "user", content: FORCE_WEATHER }],
+    tools: WEATHER_TOOLS, tool_choice: "required", user: "e2e-tools2",
+  });
+  const fj = await first.json();
+  const call = fj.choices?.[0]?.message?.tool_calls?.[0];
+  if (!call) { check("tools.multiround.answer", false, "first turn produced no call"); return; }
+  const r = await post("/v1/chat/completions", {
+    messages: [
+      { role: "user", content: FORCE_WEATHER },
+      { role: "assistant", content: null, tool_calls: [call] },
+      { role: "tool", tool_call_id: call.id, content: `{"temp_c": 18, "condition": "clear"}` },
+      { role: "user", content: "So what is the temperature? One short sentence." },
+    ],
+    tools: WEATHER_TOOLS, user: "e2e-tools2",
+  });
+  const j = await r.json();
+  check("tools.multiround.answer", /18/.test(j.choices?.[0]?.message?.content ?? ""), `content=${JSON.stringify(j.choices?.[0]?.message?.content)?.slice(0, 100)}`);
+});
+
+// 18. streaming with tools: raw emulation JSON must NOT leak as content
+await timed("tools.stream", async () => {
+  const r = await post("/v1/chat/completions", {
+    messages: [{ role: "user", content: FORCE_WEATHER }],
+    tools: WEATHER_TOOLS, tool_choice: "required", stream: true, user: "e2e-tools3",
+  });
+  const text = await r.text();
+  const deltas = [...text.matchAll(/data: (\{.*\})/g)].map((m) => { try { return JSON.parse(m[1]); } catch { return null; } }).filter(Boolean);
+  const contentPieces = deltas.flatMap((d) => d.choices?.map((c) => c.delta?.content ?? "") ?? []).join("");
+  const leaked = /"tool_calls?"/.test(contentPieces);
+  check("tools.stream.noLeak", !leaked, `leaked JSON in content: ${contentPieces.slice(0, 120)}`);
+  const hasToolDelta = deltas.some((d) => d.choices?.[0]?.delta?.tool_calls?.length);
+  check("tools.stream.toolDelta", hasToolDelta, "no tool_calls delta streamed");
+  check("tools.stream.finish", deltas.some((d) => d.choices?.[0]?.finish_reason === "tool_calls"), "no tool_calls finish reason");
+});
+
+// 19. forced tool_choice: the named function must be the one called
+await timed("tools.forced", async () => {
+  const tools = [...WEATHER_TOOLS, { type: "function", function: { name: "get_time", description: "Get current time", parameters: { type: "object", properties: {} } } }];
+  const r = await post("/v1/chat/completions", {
+    messages: [{ role: "user", content: "What time is it and what's the weather? Use a tool." }],
+    tools, tool_choice: { type: "function", function: { name: "get_time" } }, user: "e2e-tools4",
+  });
+  const j = await r.json();
+  const names = (j.choices?.[0]?.message?.tool_calls ?? []).map((c) => c.function?.name);
+  check("tools.forced.name", names.includes("get_time"), `names=${JSON.stringify(names)}`);
+});
+
 console.log("\n=== results ===");
 for (const r of results) console.log(r);
 console.log(`\n${pass} passed, ${fail} failed`);

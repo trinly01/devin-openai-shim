@@ -73,7 +73,18 @@ fall back to a dedicated `--model` process each.
 ```bash
 npm install
 npm start          # http://127.0.0.1:8787
+npm test           # fast tier: unit + integration, seconds, zero tokens
+npm run test:e2e   # live tier (server must be running): full endpoint smoke
 ```
+
+The codebase is modular — `server.js` is a thin entry (~170 lines), backend
+logic lives in `lib/` (pure logic separated from I/O), HTTP adapters in
+`routes/`. **AGENTS.md is the repo map** — read it first when navigating or
+modifying. Test tiers: `test/unit/` exercises the pure logic in
+milliseconds; `test/integration.test.js` runs the ACP layer against
+`test/fake-cli.mjs` (a deterministic JSON-RPC playback CLI) covering failure
+modes the real CLI can't produce on demand; `test-e2e.mjs` is the live
+ground-truth suite.
 
 To expose it beyond localhost, put it behind a tunnel/reverse proxy — keep
 `HOST=127.0.0.1` and let the edge handle TLS. This deployment uses Cloudflare
@@ -183,7 +194,7 @@ whether the full or free-only view was served; unauthenticated
 | `max_tokens` / `max_completion_tokens` | ⚠️ post-hoc truncation (~4 chars/token) |
 | `stream_options.include_usage` | ✅ emits usage chunk before `[DONE]` |
 | `response_format: json_object` | ✅ prompt-enforced + JSON-only reply |
-| `tools` / `tool_choice` | ⚠️ **emulated** — described in prompt, model replies `{"tool_call":{...}}` → mapped to OpenAI `tool_calls`; object form `{"type":"function",...}` forces that function |
+| `tools` / `tool_choice` | ⚠️ **emulated** — described in prompt, model replies `{"tool_call":{...}}` or a `{"tool_calls":[...]}` parallel array → mapped to OpenAI `tool_calls` (index-corrected). Object form `{"type":"function",...}` forces that function. Multi-round loops work: `tool` results are paired back to their call ids and forwarded to the session. Broken/hallucinated/off-spec calls trigger ONE corrective turn that names the valid functions. In streams, output consistent with a tool-call prefix is withheld so raw emulation JSON never leaks as content |
 | `functions` / `function_call` (legacy) | ✅ normalized to `tools` / `tool_choice` |
 | CORS | ✅ `Access-Control-Allow-Origin: *` + `OPTIONS` preflight |
 | SSE heartbeat | ✅ `: hb` comment every 15 s during generation |

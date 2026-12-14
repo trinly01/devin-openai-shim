@@ -1,0 +1,117 @@
+// routes/catalog.js — model metadata endpoints: /v1/models, /v1/catalog
+// (public), /v1/access, /health. Read-only; the only route family besides
+// images/serve that's reachable without a key — and /v1/catalog still gates
+// paid tiers behind one.
+
+import { getCatalog, resolveModel } from "../lib/catalog.js";
+import { decomposeModelUid } from "../lib/models.js";
+import { sharedClient } from "../lib/acp.js";
+import { sessions } from "../lib/sessions.js";
+import { printQueueStats } from "../lib/print.js";
+import { openaiError } from "../lib/http.js";
+import { API_KEYS, DEVIN_MODEL, TRANSPORT } from "../lib/config.js";
+
+const MODEL = { id: DEVIN_MODEL, object: "model", created: 0, owned_by: "cognition" };
+
+export default function catalogRoutes(app, { keyLabel, accessLog }) {
+  // Every catalog model is servable — base models share one acp process via
+  // per-session config; exotic flattened variants get a dedicated process.
+  // Falls back to just DEVIN_MODEL when the catalog is unreachable.
+  app.get("/v1/models", async (_req, reply) => {
+    try {
+      const { data } = await getCatalog();
+      const models = [];
+      for (const fam of data.families ?? [])
+        for (const v of fam.variants ?? [])
+          models.push({ id: v.model_uid, object: "model", created: 0, owned_by: "cognition" });
+      return reply.send({ object: "list", data: models.length ? models : [MODEL] });
+    } catch {
+      return reply.send({ object: "list", data: [MODEL] });
+    }
+  });
+  app.get("/v1/models/:id", async (req, reply) => {
+    if (req.params.id === DEVIN_MODEL) return reply.send(MODEL);
+    const mv = await resolveModel(req.params.id);
+    return mv.error
+      ? openaiError(reply, 404, "model not found")
+      : reply.send({ id: mv.model, object: "model", created: 0, owned_by: "cognition" });
+  });
+
+  // Public model catalog: `devin models list --format json`, cached 5 min,
+  // enriched with per-model image support captured from the ACP layer.
+  app.get("/v1/catalog", async (req, reply) => {
+    try {
+      const { data, stale } = await getCatalog();
+      // Free models are public metadata; anything that bills credits requires
+      // a shim API key. No key configured at all → open shim → everything is
+      // visible to everyone.
+      const authed = !API_KEYS.size || keyLabel(req) != null;
+      const filter = String(req.query.filter ?? "all").toLowerCase(); // all|free|paid|recommended
+      if (!authed && filter === "paid")
+        return openaiError(reply, 401, "paid model listing requires Authorization: Bearer <key>", "invalid_request_error");
+      const tier = req.query.tier?.toLowerCase();                     // free|low|med|high
+      const q = req.query.q?.toLowerCase();
+      const imgSupport = sharedClient.modelOptions; // may be null early — enrichment is best-effort
+      const models = [];
+      for (const fam of data.families ?? []) {
+        for (const v of fam.variants ?? []) {
+          const free = /free/i.test(v.cost_tier ?? "");
+          if (!authed && !free) continue; // hide paid tiers from the public view
+          const serving = imgSupport ? decomposeModelUid(v.model_uid, new Set(imgSupport.keys())) : null;
+          const m = {
+            model: v.model_uid,
+            label: v.label,
+            family: fam.slug,
+            aliases: fam.aliases ?? [],
+            description: v.description ?? null,
+            free,
+            recommended: free || v.model_uid === DEVIN_MODEL,
+            cost_tier: v.cost_tier ?? null,
+            cost_summary: v.cost_summary ?? null,
+            context_tokens: v.max_context_tokens ?? null,
+            output_tokens: v.max_output_tokens ?? null,
+            is_new: !!v.is_new,
+            is_beta: !!v.is_beta,
+            supports_images: serving?.base != null ? imgSupport.get(serving.base)?.supportsImages ?? null : null,
+            served: true,
+            default: v.model_uid === DEVIN_MODEL,
+          };
+          const t = (v.cost_tier ?? "").toLowerCase();
+          if (filter === "free" && !free) continue;
+          if (filter === "paid" && free) continue;
+          if (filter === "recommended" && !m.recommended) continue;
+          if (tier && !(t === "free" ? tier === "free" : t.startsWith(tier))) continue;
+          if (q && !`${m.model} ${m.label} ${m.family}`.toLowerCase().includes(q)) continue;
+          models.push(m);
+        }
+      }
+      // Public metadata — safe for edge caching. Requests carrying
+      // Authorization bypass CF cache by default, so authed callers always
+      // get the full (paid-inclusive) view from origin.
+      reply.header("Cache-Control", "public, max-age=60");
+      return reply.send({
+        object: "list",
+        served_model: DEVIN_MODEL,
+        authenticated: authed,          // false → free models only
+        filters: { filter, tier: tier ?? null, q: q ?? null },
+        stale,
+        count: models.length,
+        data: models,
+      });
+    } catch (e) {
+      return openaiError(reply, 502, `catalog unavailable: ${e.message}`, "upstream_error");
+    }
+  });
+
+  // Authenticated: per-key access stats — who called what last.
+  app.get("/v1/access", async (_req, reply) =>
+    reply.send({
+      object: "list",
+      data: [...accessLog.entries()].map(([key, a]) => ({ key, ...a })),
+    }));
+
+  app.get("/health", async (_req, reply) => {
+    const stats = printQueueStats();
+    return reply.send({ ok: true, transport: TRANSPORT, running: stats.running, queued: stats.queued, sessions: sessions.size });
+  });
+}
