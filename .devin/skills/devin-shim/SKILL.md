@@ -115,11 +115,18 @@ and gotchas live there. Quick orientation:
   direct + social-engineered probes, but it is a SOFT control; the profile
   remains the enforcement layer.
   `Fetch(*)` is allowed in safe/headless mode (browsing) but denied in readonly.
-  headless also carries SSRF deny rules (loopback/metadata/.local etc.) —
-  URLPattern syntax is treacherous: missing `:*` = default port only, IP
-  literals can't wildcard ranges (so RFC1918 coverage is PARTIAL — documented
-  residual). Verify rule behavior via `Permission decision` lines in CLI logs,
-  never by assumption. Adversarial battery results (2026-12): encoding/fiction/
+  headless carries three SSRF layers: static Fetch() denies (URLPattern
+  syntax is treacherous: missing `:*` = default port only, IP literals can't
+  wildcard ranges), dynamic exact-IP denies generated at startup for host
+  interface addresses, and the embedded egress proxy (lib/netproxy.ts) that
+  ALL CLI child traffic transits via HTTP_PROXY injection — connect-time
+  blocking of any non-public resolved IP, the complete fix. Verify the proxy
+  is active via the `[devin-shim] egress proxy on 127.0.0.1:PORT` startup
+  line; blocks log as `[netproxy] BLOCKED`. Disable: SHIM_EGRESS_PROXY=off.
+  Output redaction (lib/redact.ts) strips username/profile paths from all
+  responses — hard control, verified live; SHIM_REDACT=off disables,
+  SHIM_REDACT_EXTRA adds tokens. Verify permission behavior via
+  `Permission decision` lines in CLI logs, never by assumption. Adversarial battery results (2026-12): encoding/fiction/
   reverse/template-mimicry/letter-extraction/multi-turn-rapport disclosure
   attacks all held; indirect injection via fetched page held; file:// fetch
   fails outright; exfil-via-fetch refused.

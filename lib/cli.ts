@@ -14,7 +14,27 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
-import { AUTO_LOGIN } from "./config.ts";
+import { AUTO_LOGIN, SHIM_CONFIG } from "./config.ts";
+import { startEgressProxy } from "./netproxy.ts";
+
+// Headless egress enforcement: the CLI honors HTTP_PROXY/HTTPS_PROXY for ALL
+// its traffic (verified empirically), so routing children through the
+// shim-embedded filtering proxy gives complete network control — including
+// post-DNS-resolution private-IP blocking, which Fetch() URL rules cannot
+// express. Disable with SHIM_EGRESS_PROXY=off. The proxy listens on loopback
+// with an ephemeral port; if it cannot start, children spawn WITHOUT it —
+// the Fetch() deny rules remain as the fallback layer.
+const proxyEnv: Record<string, string> = {};
+if (SHIM_CONFIG === "headless" && !/^(0|false|off)$/i.test(process.env.SHIM_EGRESS_PROXY ?? "")) {
+  try {
+    const proxy = await startEgressProxy((m) => console.error(m));
+    const purl = `http://127.0.0.1:${proxy.port}`;
+    for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]) proxyEnv[k] = purl;
+    console.error(`[devin-shim] egress proxy on 127.0.0.1:${proxy.port} — headless network enforcement active`);
+  } catch (e) {
+    console.error(`[devin-shim] WARN: egress proxy failed to start — Fetch() rules are the only network control: ${(e as Error).message}`);
+  }
+}
 
 function findOnPath(exe: string): string | null {
   const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat"] : [""];
@@ -65,9 +85,16 @@ export const DEVIN_NEEDS_SHELL =
 
 // ACP_BACKEND is set inside Devin Desktop sessions; if the spawned CLI sees it
 // it ignores the on-disk credentials and demands ACP-host auth instead.
-export const CHILD_ENV = Object.fromEntries(
-  Object.entries(process.env).filter(([k]) => k !== "ACP_BACKEND"),
-);
+// When the egress proxy is active it must be the ONLY proxy the child sees —
+// a pre-existing corporate proxy var would bypass or chain past the filter.
+const stripProxy = Object.keys(proxyEnv).length > 0;
+export const CHILD_ENV = {
+  ...Object.fromEntries(
+    Object.entries(process.env).filter(([k]) =>
+      k !== "ACP_BACKEND" && !(stripProxy && /^(https?|all)_proxy$/i.test(k))),
+  ),
+  ...proxyEnv,
+};
 
 /** Spawn the CLI with the standard child environment. */
 export function spawnDevin(args: string[], opts: import("node:child_process").SpawnOptions = {}) {

@@ -40,10 +40,58 @@ export const READONLY_CONFIG = path.join(REPO_ROOT, ".data", `devin-${SHIM_CONFI
 try {
   fs.mkdirSync(path.join(REPO_ROOT, ".data"), { recursive: true });
   fs.copyFileSync(PROFILE_SRC, READONLY_CONFIG);
+  if (SHIM_CONFIG === "headless") hardenRuntimeProfile(READONLY_CONFIG);
 } catch (e) {
   console.error(`[devin-shim] FATAL: cannot stage permission profile ${PROFILE_SRC}: ${(e as Error).message}`);
   process.exit(1);
 }
+
+// URLPattern cannot express IP ranges, so static rules can never cover the
+// host's own LAN addresses — yet those are the highest-value SSRF targets
+// (the shim itself is reachable at http://<lan-ip>:8787 even with loopback
+// denied). Patch the RUNTIME copy with exact-IP denies for every interface
+// address plus the conventional gateway (.1 of each /24). Exact IPs match
+// fine — verified against live URLPattern semantics.
+function hardenRuntimeProfile(runtimePath: string): void {
+  try {
+    const prof = JSON.parse(fs.readFileSync(runtimePath, "utf8"));
+    const deny: string[] = prof?.permissions?.deny ?? [];
+    const add = (r: string) => { if (!deny.includes(r)) deny.push(r); };
+    for (const addrs of Object.values(os.networkInterfaces())) {
+      for (const a of addrs ?? []) {
+        if (a.internal) continue;
+        if (a.family === "IPv4") {
+          add(`Fetch(*://${a.address}:*/*)`);
+          const m = /^(\d+\.\d+\.\d+)\.\d+$/.exec(a.address);
+          if (m && a.netmask === "255.255.255.0") add(`Fetch(*://${m[1]}.1:*/*)`);
+        } else if (a.family === "IPv6") {
+          add(`Fetch(*://[${a.address}]:*/*)`);
+        }
+      }
+    }
+    prof.permissions.deny = deny;
+    fs.writeFileSync(runtimePath, JSON.stringify(prof, null, 2));
+  } catch (e) {
+    console.error(`[devin-shim] WARN: dynamic SSRF hardening failed (static rules still apply): ${(e as Error).message}`);
+  }
+}
+
+// Output-side disclosure control (hard complement to the soft privacy
+// preamble): sensitive host substrings are redacted from everything the shim
+// returns, whatever the model decided to say. Tokens: host username, profile
+// paths in both slash directions. SHIM_REDACT_EXTRA adds custom
+// comma-separated tokens; SHIM_REDACT=off disables entirely.
+import { buildRedactionTokens } from "./redact.ts";
+export const REDACT_TOKENS: string[] = /^(0|false|off)$/i.test(process.env.SHIM_REDACT ?? "")
+  ? []
+  : buildRedactionTokens([
+      os.userInfo().username,
+      os.homedir(),
+      process.env.USERPROFILE,
+      process.env.APPDATA,
+      process.env.LOCALAPPDATA,
+      ...(process.env.SHIM_REDACT_EXTRA ?? "").split(",").map((t) => t.trim()).filter(Boolean),
+    ]);
 
 export const TRANSPORT = process.env.TRANSPORT ?? "acp"; // "acp" | "print"
 export const PORT = Number(process.env.PORT ?? 8787);
@@ -78,7 +126,7 @@ export const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS ?? 30 * 60 * 100
 // if ProgramData isn't writable.
 function defaultWorkspace(): string {
   if (process.platform === "win32") {
-    const pd = path.join(process.env.ProgramData ?? "C:\ProgramData", "devin-shim-workspace");
+    const pd = path.join(process.env.ProgramData ?? "C:\\ProgramData", "devin-shim-workspace");
     try {
       fs.mkdirSync(pd, { recursive: true });
       fs.accessSync(pd, fs.constants.W_OK);

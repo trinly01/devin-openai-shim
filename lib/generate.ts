@@ -16,7 +16,8 @@ import type { CancelHandle, ChunkHandler } from "./acp.ts";
 import { applyPostHoc, deltaMessages, estimateTokens, flattenMessages } from "./convert.ts";
 import { messagesToBlocks } from "./blocks.ts";
 import { authRemedy, isAuthError } from "./cli.ts";
-import { ACP_MODE, ACP_TOOLS_MODE, DEVIN_MODEL, PRIVACY_PREAMBLE, TRANSPORT } from "./config.ts";
+import { ACP_MODE, ACP_TOOLS_MODE, DEVIN_MODEL, PRIVACY_PREAMBLE, REDACT_TOKENS, TRANSPORT } from "./config.ts";
+import { createStreamRedactor, redactText } from "./redact.ts";
 
 /**
  * The core conversation driver: prompts the ACP session keyed by the
@@ -81,13 +82,28 @@ export async function acpChat(
     // silently dropped tool results and broke the multi-round tool loop.
     const delta = s.hasHistory ? deltaMessages(messages) : messages;
     const blocks = delta.length ? await messagesToBlocks(delta) : await messagesToBlocks(messages);
+    // Output-side redaction — the hard disclosure control. Chunks pass
+    // through stateful redactors (sensitive strings can straddle chunk
+    // boundaries, so a tail is held back and flushed at turn end); the
+    // accumulated text is therefore redacted by construction, in both
+    // streaming and non-streaming paths, whatever the model decided to say.
+    let redText = createStreamRedactor(REDACT_TOKENS);
+    let redThought = createStreamRedactor(REDACT_TOKENS);
     let acc = "", thought_acc = "";
     const cb: ChunkHandler = (kind, t) => {
-      if (kind === "thought") thought_acc += t; else acc += t;
-      onChunk?.(kind, t);
+      const safe = (kind === "thought" ? redThought : redText).push(t);
+      if (!safe) return;
+      if (kind === "thought") thought_acc += safe; else acc += safe;
+      onChunk?.(kind, safe);
+    };
+    const flushRedactors = () => {
+      const tTail = redText.flush(), thTail = redThought.flush();
+      if (tTail) { acc += tTail; onChunk?.("text", tTail); }
+      if (thTail) { thought_acc += thTail; onChunk?.("thought", thTail); }
     };
     try {
       const r = await client.prompt(s.sessionId, blocks, cb, ctrl);
+      flushRedactors();
       s.hasHistory = true;
       return { text: acc, thought: thought_acc, usage: r?.usage ?? null };
     } catch (e) {
@@ -99,7 +115,10 @@ export async function acpChat(
       s.hasHistory = false;
       persistSessions();
       acc = ""; thought_acc = "";
+      redText = createStreamRedactor(REDACT_TOKENS);
+      redThought = createStreamRedactor(REDACT_TOKENS);
       const r = await client.prompt(s.sessionId, await messagesToBlocks(messages), cb, ctrl);
+      flushRedactors();
       s.hasHistory = true;
       return { text: acc, thought: thought_acc, usage: r?.usage ?? null };
     }
@@ -174,7 +193,7 @@ export async function generateOne(body: ChatBody, onChunk?: ChunkHandler | null,
   const dims = generationDims(body);
   const r = TRANSPORT === "acp"
     ? await acpChat(model, convKey, msgs, onChunk, mode, dims, ctrl)
-    : await runDevinPrint(flattenMessages(msgs), model).then((text): GenerationResult => ({ text, usage: null, thought: "" }));
+    : await runDevinPrint(flattenMessages(msgs), model).then((text): GenerationResult => ({ text: redactText(text, REDACT_TOKENS), usage: null, thought: "" }));
 
   if (TRANSPORT === "acp" && wantsClientTools) {
     const parsed = parseToolCalls(r.text, body.tools);

@@ -112,13 +112,26 @@ Defense-in-depth notes, honestly assessed:
   deny-rule blocked). Disable with `SHIM_PRIVACY_PREAMBLE=off`.
 - Web tools remain an egress channel in `headless` — a prompt-injected agent
   could fetch attacker-controlled URLs. That's inherent to allowing research;
-  the injected agent just can't reach local secrets anymore. SSRF is
-  deny-rule mitigated (loopback, localhost, metadata endpoint, `.local`/
-  `.internal`/`.lan`/`.home`/`.corp` hostnames, common gateways — all
-  enforced, not voluntary) but **partially**: WHATWG URLPattern cannot express
-  IP ranges, so arbitrary RFC1918 addresses on your LAN remain fetchable.
-  If that matters, use `readonly` (denies fetch entirely) or put the host
-  behind real network segmentation.
+  the injected agent just can't reach local secrets anymore.
+- **SSRF is closed at three layers in `headless`**: (1) static Fetch() denies
+  (loopback, metadata, `.local`/`.internal` hostnames), (2) dynamic exact-IP
+  denies generated at startup for every host interface address + gateway —
+  the host's own LAN IP was the worst gap, and (3) an embedded filtering
+  forward proxy (`lib/netproxy.ts`) that all CLI child traffic transits —
+  the CLI honors `HTTP_PROXY`/`HTTPS_PROXY` for everything, verified — which
+  blocks ANY non-public destination at connect time after DNS resolution.
+  Layer 3 is what makes coverage complete: URLPattern rules can't express
+  ranges, but the proxy doesn't pattern-match URLs, it classifies resolved
+  IPs. Verified live: `192.168.1.99` (arbitrary RFC1918, unreachable by any
+  rule) blocked with `[netproxy] BLOCKED` while `httpbin.org` fetched fine.
+  Disable with `SHIM_EGRESS_PROXY=off` (not recommended).
+- **Output redaction is the hard complement to the privacy preamble**
+  (`lib/redact.ts`): the host username and profile paths are redacted from
+  every response, streaming or not, whatever the model decided to say —
+  verified live (a benign "write praise about Trinm" came back with
+  `[redacted]`). Cost: genuine user content containing those exact strings
+  is mangled too — inherent to output filtering. Custom tokens via
+  `SHIM_REDACT_EXTRA`, disable with `SHIM_REDACT=off`.
 - Client-side tool declarations (Directus `trigger-flow`, CMS writes) are
   authorized by the client token, not the shim — scope those tokens tightly.
 

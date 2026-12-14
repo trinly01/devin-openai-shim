@@ -44,6 +44,8 @@ lib/
   responses.ts       Responses-API normalization/assembly + respStore
   images.ts          emulated image pipeline (model writes SVG)
   http.ts            OpenAI error shape, CORS, SSE/cfFlush/disconnect helpers
+  redact.ts          PURE — output redaction: sensitive host substrings never leave
+  netproxy.ts        embedded filtering forward proxy (the SSRF-complete layer)
 routes/              thin Fastify adapters — validation + SSE plumbing only
   chat.ts            POST /v1/chat/completions (the money route)
   responses.ts       Responses API: sync/stream/background + retrieval
@@ -82,9 +84,12 @@ test/
    denies all local machine access (fs tools, Read/Write scopes, MCP —
    user-level mcp_config.json carries personal accounts) and keeps only web
    research tools. Context disclosure is mitigated (not eliminated) by a
-   username-free workspace default (ProgramData, not temp) and the
-   PRIVACY_PREAMBLE soft layer primed into fresh sessions — both verified
-   against direct and social-engineered probes. The ACP layer additionally
+   username-free workspace default (ProgramData, not temp), the
+   PRIVACY_PREAMBLE soft layer primed into fresh sessions, hard output
+   redaction (lib/redact.ts — username/paths can never leave, verified live),
+   and the egress proxy (lib/netproxy.ts — all CLI child traffic transit-
+   filtered at connect time post-DNS-resolution; the only complete SSRF fix
+   since URLPattern can't express ranges). The ACP layer additionally
    refuses every agent→client request. `test/unit/security.test.ts` asserts these contracts — if you
    change the profiles intentionally, change the test intentionally.
 4. **ACP protocol** (verified v3000.17.16): never `session/new` before
