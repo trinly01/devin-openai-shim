@@ -33,6 +33,7 @@ lib/
   config.ts          all env parsing + permission-profile staging (imports exit on fatal misconfig)
   cli.ts             binary resolution, spawn helper, CHILD_ENV, auth recovery
   models.ts          PURE — thought levels, effort mapping, uid decomposition
+  agenttypes.ts      PURE — virtual agent-model vocabulary (devin-summarizer et al.)
   tools.ts           PURE — tool preamble, multi-call parse/validate, stream redactor
   convert.ts         PURE — transcript flattening, post-hoc, usage mapping
   catalog.ts         `devin models list` fetch/cache, request-model validation
@@ -122,4 +123,15 @@ test/
 - The CLI log line `Permission decision for tool X: auto-decided ...` is the
   ground truth for whether a rule actually fired — use it when verifying.
 - `/v1/catalog` is intentionally public but shows free tiers only without a key.
+- Session priming (privacy/tools contracts) injects ONLY into fresh-session
+  transcripts. Re-sending priming inside a delta re-injects it as the newest
+  content — observed live hijacking reference resolution in the summarizer
+  harness ("summarize it" summarized the preamble, not the conversation).
+  Clients echoing full history never triggered this; server-continuity
+  clients hit it every turn. Turn-level instructions (json format) are the
+  exception — they must ride every delta.
+- `--agent-type` is a PROCESS-level spawn flag, not a per-session config —
+  virtual agent models (lib/agenttypes.ts) therefore pool one process per
+  type, lazily. Verified: harnesses are conversational with memory (they are
+  not one-shot), follow instructions, and stream normally.
 - `test-image.ts` referenced in older notes does not exist — stale IDE tab.

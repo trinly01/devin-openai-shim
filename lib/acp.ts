@@ -25,6 +25,7 @@ import readline from "node:readline";
 import type { Readable } from "node:stream";
 import { spawnDevin, authRemedy, isAuthError } from "./cli.ts";
 import { closestLevel, decomposeModelUid } from "./models.ts";
+import { virtualAgentMeta } from "./agenttypes.ts";
 import { ACP_CWD, READONLY_CONFIG, REPO_ROOT, TIMEOUT_MS } from "./config.ts";
 import type { AcpUsage } from "./types.ts";
 
@@ -90,6 +91,7 @@ export interface CancelHandle {
 
 export class AcpClient {
   private spawnModel: string | null;
+  private agentType: string | null;
   private spawnImpl: SpawnImpl;
   private proc: ProcLike | null = null;
   private nextId = 1;
@@ -105,9 +107,12 @@ export class AcpClient {
    *   selection); a uid → dedicated process pinned via `--model`.
    * @param deps - test hook: override the process spawner (integration
    *   tests inject the fake CLI here). Production callers never pass this.
+   *   `deps.agentType` pins the process to a specialist agent harness
+   *   (`--agent-type`) — model selection is left to the harness default.
    */
-  constructor(spawnModel: string | null, deps: { spawn?: SpawnImpl } = {}) {
+  constructor(spawnModel: string | null, deps: { spawn?: SpawnImpl; agentType?: string | null } = {}) {
     this.spawnModel = spawnModel;
+    this.agentType = deps.agentType ?? null;
     this.spawnImpl = deps.spawn ?? ((args, opts) => spawnDevin(args, opts) as unknown as ProcLike);
   }
 
@@ -115,6 +120,7 @@ export class AcpClient {
     // --config is a global flag and must precede the `acp` subcommand.
     const a = ["--config", READONLY_CONFIG, "acp"];
     if (this.spawnModel) a.push("--model", this.spawnModel);
+    if (this.agentType) a.push("--agent-type", this.agentType);
     return a;
   }
 
@@ -308,11 +314,16 @@ export class AcpClient {
 
 // ---------------------------------------------------------------------------
 // Process pool: one shared client for everything in the session-selectable
-// base-model list + lazily spawned dedicated processes for exotic uids.
+// base-model list + lazily spawned dedicated processes for exotic uids +
+// one lazily spawned process per specialist agent type. Agent-type processes
+// are process-level harnesses (`--agent-type` is a spawn flag, NOT a
+// per-session config option — verified against the CLI), so the pool dimension
+// is the only correct shape; lazy spawning keeps unused types free.
 // ---------------------------------------------------------------------------
 
 export const sharedClient = new AcpClient(null);
 const dedicatedClients = new Map<string, AcpClient>(); // uid -> AcpClient (spawned with --model uid)
+const typeClients = new Map<string, AcpClient>();      // agent type -> AcpClient (spawned with --agent-type)
 
 export interface Serving {
   client: AcpClient;
@@ -320,15 +331,25 @@ export interface Serving {
   base: string | null;
   thought?: string;
   speed?: string;
+  /** Set when the request is served by a specialist agent harness. */
+  agentType?: string;
 }
 
 /**
- * Resolve which process serves a model and in what shape. Awaiting the
- * shared process's model-options capture — cheap, one bootstrap session at
- * startup. Returns { client, base, thought?, speed? } where base null means
- * the process itself pins the model (no per-session switch).
+ * Resolve which process serves a model and in what shape. Virtual agent
+ * models intercept FIRST — they must not wait on (or be confused by) the
+ * shared process's model catalog. Returns { client, base, thought?, speed? }
+ * where base null means the process itself pins the model (no per-session
+ * switch) — true for both dedicated `--model` processes and agent-type
+ * harnesses, which select their own model.
  */
 export async function servingFor(uid: string): Promise<Serving> {
+  const agent = virtualAgentMeta(uid);
+  if (agent) {
+    let c = typeClients.get(agent.type);
+    if (!c) { c = new AcpClient(null, { agentType: agent.type }); typeClients.set(agent.type, c); }
+    return { client: c, base: null, agentType: agent.type };
+  }
   const opts = await sharedClient.ensureModelOptions().catch(() => null);
   const decomposed = opts ? decomposeModelUid(uid, new Set(opts.keys())) : null;
   if (decomposed) return { client: sharedClient, base: decomposed.base, thought: decomposed.thought, speed: decomposed.speed };

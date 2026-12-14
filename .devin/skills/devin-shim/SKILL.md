@@ -400,3 +400,17 @@ Canonical topics and where they live in those docs:
   still need the dashboard.
 - `cloudflared` on Windows won't auto-update and warns it can't load the
   system CA pool — harmless for tunnels to localhost origins.
+
+## Specialist agent types (virtual models)
+
+`devin-summarizer` / `devin-review` / `devin-codemap` are virtual models
+backed by `devin acp --agent-type` processes (one lazy pooled process per
+type — `--agent-type` is spawn-level, not per-session). They are the
+multi-agent answer for orchestration clients: distinct conversation keys
+already give independent persistent agents; virtual models give specialized
+harnesses. `devin-summarizer` is the cheap/fast workhorse for memory
+compaction and digests. Harnesses are conversational WITH memory (probed) —
+but priming messages (privacy/tools contracts) must only inject into
+fresh-session transcripts or they hijack reference resolution (the
+"summarize it" incident — see AGENTS.md gotchas).
+

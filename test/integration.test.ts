@@ -137,3 +137,23 @@ test("model options capture: base list + image-support metadata", async () => {
   assert.equal(c.modelOptions!.get("swe-2-1-priority")!.supportsImages, false);
   c.dispose();
 });
+
+test("agent-type clients spawn with --agent-type after the acp subcommand", async () => {
+  let captured: string[] = [];
+  const c = new AcpClient(null, {
+    agentType: "summarizer",
+    spawn: (args, opts) => {
+      captured = [...(args as string[])];
+      return spawn(process.execPath, [FAKE], opts as object) as never;
+    },
+  });
+  const sid = await newPromptableSession(c);
+  assert.match(sid, /^fake-sess-/);
+  const acpAt = captured.indexOf("acp");
+  const typeAt = captured.indexOf("--agent-type");
+  assert.ok(acpAt !== -1 && typeAt > acpAt, `--agent-type must follow the acp subcommand: ${captured.join(" ")}`);
+  assert.equal(captured[typeAt + 1], "summarizer");
+  // Type clients never pin --model — the harness selects its own.
+  assert.equal(captured.includes("--model"), false);
+  c.dispose();
+});

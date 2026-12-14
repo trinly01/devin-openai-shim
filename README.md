@@ -68,6 +68,32 @@ CLI's own suffix vocabulary (the same decomposition the CLI applies to
 `--model` at spawn). Rare uids that don't decompose (exotic fusion combos)
 fall back to a dedicated `--model` process each.
 
+**Specialist agent types (virtual models):** the CLI ships harness-specialized
+agents (`devin acp --agent-type …`), exposed as virtual models because the
+model name is the one configuration surface every OpenAI-compatible client
+has — selecting `devin-summarizer` in a Directus/OpenClaw model dropdown
+needs zero client-side support:
+
+| virtual model | harness | tools | use for |
+|---|---|---|---|
+| `devin-summarizer` | `summarizer` | none | cheap fast summarization — memory compaction, thread digests |
+| `devin-review` | `review` | read-only + shell | diff review (correctness/style/security) |
+| `devin-codemap` | `codemap` | read-only | structured codebase mapping |
+
+`--agent-type` is a process-level spawn flag, not a per-session option, so
+each type lazily gets ONE pooled process on first use — unused types cost
+nothing. Note for `headless` deployments: the permission profile denies all
+local tool use, so `devin-review`/`devin-codemap` operate on content supplied
+IN the conversation (pasted diffs, inlined files) rather than the host
+filesystem — the correct posture for internet-facing use. `devin-summarizer`
+is unaffected (tool-less by design). Type sessions otherwise behave exactly like normal ones
+(multi-turn, streaming, redaction, real usage). The CLI's `lister` type is
+deliberately unexposed (internal utility, not conversational).
+
+**Multi-agent concurrency** needs no special support: every `user` /
+`x-session-id` conversation key is already an independent persistent agent —
+clients orchestrate fleets of them by using distinct keys.
+
 ## Security — read this before exposing the shim
 
 **The agent behind the shim is a coding agent running on your machine.** What
@@ -252,7 +278,7 @@ whether the full or free-only view was served; unauthenticated
 
 | Param | Behavior |
 |-------|----------|
-| `model` | ✅ any catalog model — validated against `devin models list`, else `404 model_not_found`; `DEVIN_MODEL` when omitted |
+| `model` | ✅ any catalog model — validated against `devin models list`, else `404 model_not_found`; `DEVIN_MODEL` when omitted. Virtual agent models (`devin-summarizer` / `devin-review` / `devin-codemap`) are always valid |
 | `messages` | ✅ full roles incl. `tool` results |
 | `content[]` `image_url` | ✅ data: URLs + http(s) fetch (acp); → ACP `image` blocks |
 | `content[]` `file` / `input_file` | ✅ text/* base64 inlined (acp) |

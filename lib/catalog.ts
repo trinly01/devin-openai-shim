@@ -4,6 +4,7 @@
 // hot path off the subprocess.
 
 import { spawnDevin, authRemedy, isAuthError } from "./cli.ts";
+import { isVirtualAgentModel } from "./agenttypes.ts";
 import { DEVIN_MODEL, REPO_ROOT } from "./config.ts";
 
 const CATALOG_TTL_MS = 5 * 60 * 1000;
@@ -71,6 +72,10 @@ export async function getCatalog(): Promise<CatalogCache> {
  */
 export async function resolveModel(requested?: string): Promise<{ model: string; error?: undefined } | { error: string; model?: undefined }> {
   if (!requested || requested === DEVIN_MODEL) return { model: requested || DEVIN_MODEL };
+  // Virtual agent models are closed static vocabulary — they exist whether
+  // or not the catalog is reachable, because their process doesn't depend
+  // on the account model list at all.
+  if (isVirtualAgentModel(requested)) return { model: requested };
   try {
     const { data } = await getCatalog();
     for (const fam of data.families ?? [])

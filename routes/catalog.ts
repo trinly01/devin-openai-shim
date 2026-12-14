@@ -4,6 +4,7 @@
 // paid tiers behind one.
 
 import { getCatalog, resolveModel } from "../lib/catalog.ts";
+import { AGENT_TYPES } from "../lib/agenttypes.ts";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { decomposeModelUid } from "../lib/models.ts";
 import { sharedClient } from "../lib/acp.ts";
@@ -34,9 +35,12 @@ export default function catalogRoutes(app: FastifyInstance, { keyLabel, accessLo
       for (const fam of data.families ?? [])
         for (const v of fam.variants ?? [])
           models.push({ id: v.model_uid, object: "model", created: 0, owned_by: "cognition" });
+      // Virtual agent models are always listed — specialist harnesses are
+      // exactly what model pickers in orchestration clients need to see.
+      for (const a of AGENT_TYPES) models.push({ id: a.model, object: "model", created: 0, owned_by: "cognition" });
       return reply.send({ object: "list", data: models.length ? models : [MODEL] });
     } catch {
-      return reply.send({ object: "list", data: [MODEL] });
+      return reply.send({ object: "list", data: [MODEL, ...AGENT_TYPES.map((a) => ({ id: a.model, object: "model", created: 0, owned_by: "cognition" }))] });
     }
   });
   app.get("/v1/models/:id", async (req: FastifyRequest, reply: FastifyReply) => {
@@ -93,6 +97,32 @@ export default function catalogRoutes(app: FastifyInstance, { keyLabel, accessLo
           if (tier && !(t === "free" ? tier === "free" : t.startsWith(tier))) continue;
           if (q && !`${m.model} ${m.label} ${m.family}`.toLowerCase().includes(q)) continue;
           models.push(m);
+        }
+      }
+      // Specialist agent harnesses — a separate family so orchestration
+      // clients can find them by scanning, with their tool surface declared.
+      // Filter semantics: no inherent tier of their own (cost follows the
+      // model the harness runs), so paid/tier filters exclude them, free
+      // includes them, recommended includes only the summarizer.
+      if (filter !== "paid" && !tier) {
+        for (const a of AGENT_TYPES) {
+          if (filter === "recommended" && a.type !== "summarizer") continue;
+          if (q && !`${a.model} ${a.label} agent`.toLowerCase().includes(q)) continue;
+          models.push({
+            model: a.model,
+            label: a.label,
+            family: "agent",
+            aliases: [],
+            description: a.description,
+            free: true, // no tier of its own — inherits whatever model the harness runs
+            recommended: a.type === "summarizer",
+            cost_tier: "free",
+            cost_summary: "specialist agent harness — cost depends on the model it runs",
+            agent_type: a.type,
+            agent_tools: a.tools,
+            served: true,
+            default: false,
+          });
         }
       }
       // Public metadata — safe for edge caching. Requests carrying

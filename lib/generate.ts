@@ -50,6 +50,7 @@ export async function acpChat(
   mode: string = ACP_MODE,
   dims: GenerationDims = {},
   ctrl: CancelHandle | null = null,
+  priming: Message[] = [],
 ): Promise<GenerationResult> {
   const thought = dims.thought ?? null;
   const speed = dims.speed ?? null;
@@ -80,8 +81,20 @@ export async function acpChat(
     // after the last assistant message: tool results (the client executed
     // the calls!) and new user input. Forwarding only the last USER message
     // silently dropped tool results and broke the multi-round tool loop.
-    const delta = s.hasHistory ? deltaMessages(messages) : messages;
-    const blocks = delta.length ? await messagesToBlocks(delta) : await messagesToBlocks(messages);
+    //
+    // Priming messages (privacy/tools contracts) are shim-owned and belong
+    // ONLY to fresh-session transcripts: the CLI retains them in context for
+    // the conversation's life. Re-sending them inside a delta re-injects the
+    // contract as the most recent content — observed hijacking reference
+    // resolution in specialist harnesses ("summarize it" summarized the
+    // preamble instead of the conversation). Clients that echo full history
+    // never triggered this (the primed messages sit before the first
+    // assistant message, naturally outside the delta); server-continuity
+    // clients hit it every turn.
+    const fresh = !s.hasHistory;
+    const delta = fresh ? messages : deltaMessages(messages);
+    const effective = fresh && priming.length ? [...priming, ...delta] : delta;
+    const blocks = effective.length ? await messagesToBlocks(effective) : await messagesToBlocks(messages);
     // Output-side redaction — the hard disclosure control. Chunks pass
     // through stateful redactors (sensitive strings can straddle chunk
     // boundaries, so a tail is held back and flushed at turn end); the
@@ -111,13 +124,14 @@ export async function acpChat(
       // login window and fail fast instead of a pointless replay.
       if (isAuthError(e)) throw new Error(authRemedy(e as Error));
       // Session may have died with a restarted acp process — recreate once.
+      // Fresh again: priming must go back in front of the full transcript.
       s.sessionId = await client.newSession({ mode, baseModel: serving.base, thought, speed });
       s.hasHistory = false;
       persistSessions();
       acc = ""; thought_acc = "";
       redText = createStreamRedactor(REDACT_TOKENS);
       redThought = createStreamRedactor(REDACT_TOKENS);
-      const r = await client.prompt(s.sessionId, await messagesToBlocks(messages), cb, ctrl);
+      const r = await client.prompt(s.sessionId, await messagesToBlocks([...priming, ...messages]), cb, ctrl);
       flushRedactors();
       s.hasHistory = true;
       return { text: acc, thought: thought_acc, usage: r?.usage ?? null };
@@ -170,8 +184,17 @@ export async function generateOne(body: ChatBody, onChunk?: ChunkHandler | null,
   const model = resolved.model!;
   const convKey = convKeyOverride ?? body.user ?? body.__sessionHeader ?? crypto.randomUUID();
   const msgs = [...(body.messages ?? [])];
+  // Two injection classes with different lifetimes:
+  //  - PRIMING (privacy + tools contracts): session-level, immutable for the
+  //    conversation (tool mode is keyed into the session). Injected only
+  //    when the session is fresh — acpChat owns that decision.
+  //  - TURN-LEVEL (json format instructions): per-request requirements that
+  //    must ride with every delta or a mid-conversation format request
+  //    would never reach the agent.
+  const priming: Message[] = [];
+  if (PRIVACY_PREAMBLE) priming.push({ role: "system", content: PRIVACY_PREAMBLE });
   if (body.tools?.length && body.tool_choice !== "none") {
-    msgs.unshift({ role: "system", content: toolsPreamble(body.tools, body.tool_choice) });
+    priming.push({ role: "system", content: toolsPreamble(body.tools, body.tool_choice) });
   }
   if (body.response_format?.type === "json_object") {
     msgs.unshift({ role: "system", content: "Respond with a single valid JSON object only. No prose, no markdown fences." });
@@ -179,12 +202,8 @@ export async function generateOne(body: ChatBody, onChunk?: ChunkHandler | null,
     const js = body.response_format.json_schema ?? {};
     msgs.unshift({ role: "system", content: `Respond with a single JSON object that validates against this JSON Schema. No prose, no markdown fences.\nSchema: ${JSON.stringify(js.schema ?? js)}` });
   }
-  // Privacy contract lands at position 0 (unshifted last). It is part of the
-  // primed transcript, so a fresh session carries it in context for the whole
-  // conversation — delta forwarding on later turns never re-sends it because
-  // it sits before the first assistant message. SOFT control: the permission
+  // Privacy contract is priming[0]. It is a SOFT control: the permission
   // profile is the enforcement layer, this only steers voluntary disclosure.
-  if (PRIVACY_PREAMBLE) msgs.unshift({ role: "system", content: PRIVACY_PREAMBLE });
   // Client-declared tools mean the client executes calls itself — switch the
   // session to the toolless persona so the agent emits tool_call JSON instead
   // of narrating and attempting the action with its own tools.
@@ -192,8 +211,9 @@ export async function generateOne(body: ChatBody, onChunk?: ChunkHandler | null,
   const mode = wantsClientTools ? ACP_TOOLS_MODE : ACP_MODE;
   const dims = generationDims(body);
   const r = TRANSPORT === "acp"
-    ? await acpChat(model, convKey, msgs, onChunk, mode, dims, ctrl)
-    : await runDevinPrint(flattenMessages(msgs), model).then((text): GenerationResult => ({ text: redactText(text, REDACT_TOKENS), usage: null, thought: "" }));
+    ? await acpChat(model, convKey, msgs, onChunk, mode, dims, ctrl, priming)
+    // print is stateless — every run is fresh, so priming always applies.
+    : await runDevinPrint(flattenMessages([...priming, ...msgs]), model).then((text): GenerationResult => ({ text: redactText(text, REDACT_TOKENS), usage: null, thought: "" }));
 
   if (TRANSPORT === "acp" && wantsClientTools) {
     const parsed = parseToolCalls(r.text, body.tools);
@@ -226,7 +246,7 @@ export async function generateOne(body: ChatBody, onChunk?: ChunkHandler | null,
       const retry = await acpChat(model, convKey, [...msgs, { role: "assistant", content: r.text }, {
         role: "user",
         content: retryMsg,
-      }], null, mode, dims).catch(() => null);
+      }], null, mode, dims, null, priming).catch(() => null);
       if (retry && parseToolCalls(retry.text, body.tools)?.calls?.length) {
         return { ...retry, model, thought: `${r.thought ?? ""}${retry.thought ?? ""}` };
       }
