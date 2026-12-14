@@ -1,4 +1,4 @@
-// server.js — thin entry point: environment wiring, the Fastify instance,
+// server.ts — thin entry point: environment wiring, the Fastify instance,
 // cross-cutting hooks (CORS, auth, access log), route registration, and
 // startup. ALL endpoint logic lives in routes/, ALL backend logic in lib/ —
 // if you're looking for behavior, you're in the wrong file. See AGENTS.md
@@ -11,21 +11,30 @@
 //    (public metadata, free tiers only without a key) and /v1/images/serve/*
 //    (unguessable ids). Keys are compared timing-safe and never logged.
 //  - Hijacked responses (SSE, file downloads) bypass fastify hooks entirely
-//    — those paths write CORS headers manually; see lib/http.js.
+//    — those paths write CORS headers manually; see lib/http.ts.
 
 import Fastify from "fastify";
+import type { FastifyRequest } from "fastify";
 import crypto from "node:crypto";
-import { API_KEYS, ACP_MODE, DEVIN_MODEL, HOST, MAX_CONCURRENT, PORT, SHIM_CONFIG, TRANSPORT } from "./lib/config.js";
-import { DEVIN_BIN, DEVIN_NEEDS_SHELL } from "./lib/cli.js";
-import { sharedClient } from "./lib/acp.js";
-import { CORS_HEADERS, openaiError } from "./lib/http.js";
-import chatRoutes from "./routes/chat.js";
-import responsesRoutes from "./routes/responses.js";
-import catalogRoutes from "./routes/catalog.js";
-import filesRoutes from "./routes/files.js";
-import emulatedRoutes from "./routes/emulated.js";
-import assistantsRoutes from "./routes/assistants.js";
-import miscRoutes from "./routes/misc.js";
+import { API_KEYS, ACP_MODE, DEVIN_MODEL, HOST, MAX_CONCURRENT, PORT, SHIM_CONFIG, TRANSPORT } from "./lib/config.ts";
+import { DEVIN_BIN, DEVIN_NEEDS_SHELL } from "./lib/cli.ts";
+import { sharedClient } from "./lib/acp.ts";
+import { CORS_HEADERS, openaiError } from "./lib/http.ts";
+import chatRoutes from "./routes/chat.ts";
+import responsesRoutes from "./routes/responses.ts";
+import catalogRoutes from "./routes/catalog.ts";
+import filesRoutes from "./routes/files.ts";
+import emulatedRoutes from "./routes/emulated.ts";
+import assistantsRoutes from "./routes/assistants.ts";
+import miscRoutes from "./routes/misc.ts";
+
+// The auth hook stamps the resolved key label onto the request for the
+// access-log hook — idiomatic fastify request decoration.
+declare module "fastify" {
+  interface FastifyRequest {
+    __keyLabel?: string;
+  }
+}
 
 console.log(`[devin-shim] Devin CLI: ${DEVIN_BIN}${DEVIN_NEEDS_SHELL ? " (via shell)" : ""}`);
 
@@ -41,10 +50,10 @@ const app = Fastify({
 app.addContentTypeParser("application/json", { parseAs: "string" }, function (_req, body, done) {
   if (body == null || body === "") return done(null, {});
   try {
-    done(null, JSON.parse(body));
+    done(null, JSON.parse(body as string));
   } catch (err) {
-    err.statusCode = 400;
-    done(err);
+    (err as { statusCode?: number }).statusCode = 400;
+    done(err as Error);
   }
 });
 
@@ -53,8 +62,8 @@ app.addContentTypeParser("application/json", { parseAs: "string" }, function (_r
 // for an OpenAI API — collect it as a buffer too rather than 415ing.
 for (const type of ["multipart/form-data", "*"]) {
   app.addContentTypeParser(type, function (_req, payload, done) {
-    const chunks = [];
-    payload.on("data", (c) => chunks.push(c));
+    const chunks: Buffer[] = [];
+    payload.on("data", (c: Buffer) => chunks.push(c));
     payload.on("end", () => done(null, Buffer.concat(chunks)));
     payload.on("error", done);
   });
@@ -71,18 +80,25 @@ app.addHook("onSend", async (_req, reply) => {
 
 // Per-key access stats (in-memory; restart resets). One log line per
 // authenticated request + one per denial — no per-chunk/body logging.
-const accessLog = new Map(); // label -> {requests, last_at, last_route, last_ip, last_user}
+interface AccessEntry {
+  requests: number;
+  last_at?: string;
+  last_route?: string;
+  last_ip?: string;
+  last_user?: string | null;
+}
+const accessLog = new Map<string, AccessEntry>();
 const SKIP_LOG = new Set(["/health"]); // monitoring noise
 
-const reqPath = (req) => req.url.split("?")[0];
+const reqPath = (req: FastifyRequest): string => req.url.split("?")[0];
 
-function recordAccess(label, req) {
+function recordAccess(label: string, req: FastifyRequest): void {
   const a = accessLog.get(label) ?? { requests: 0 };
   a.requests++;
   a.last_at = new Date().toISOString();
   a.last_route = `${req.method} ${reqPath(req)}`;
   a.last_ip = req.ip;
-  a.last_user = req.body?.user ?? req.headers["x-session-id"] ?? null;
+  a.last_user = (req.body as { user?: string } | undefined)?.user ?? (req.headers["x-session-id"] as string | undefined) ?? null;
   accessLog.set(label, a);
   if (!SKIP_LOG.has(reqPath(req))) {
     console.log(`[access] ${a.last_at} key=${label} ${a.last_route} ip=${req.ip}${a.last_user ? ` user=${a.last_user}` : ""}`);
@@ -92,7 +108,7 @@ function recordAccess(label, req) {
 // Returns the configured key's label when the request carries a valid
 // `Authorization: Bearer` key, else null. Used both for hard auth gating and
 // for catalog's free-vs-paid visibility split. Timing-safe comparison.
-function keyLabel(req) {
+function keyLabel(req: FastifyRequest): string | null {
   const token = (req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
   const tb = Buffer.from(token);
   for (const [k, l] of API_KEYS)
@@ -141,7 +157,7 @@ miscRoutes(app);
 app.setNotFoundHandler(async (req, reply) =>
   openaiError(reply, 404, `unknown route ${req.method} ${reqPath(req)}`, "not_found"),
 );
-app.setErrorHandler(async (err, req, reply) => {
+app.setErrorHandler(async (err: Error & { statusCode?: number; code?: string }, req, reply) => {
   if (reply.raw.headersSent) return reply.raw.end();
   const status = err.statusCode ?? 500;
   const msg = err.code === "FST_ERR_CTP_BODY_TOO_LARGE" ? "request body exceeds 4mb limit"

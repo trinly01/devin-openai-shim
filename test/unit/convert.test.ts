@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyPostHoc, contentText, deltaMessages, estimateTokens, flattenMessages, realUsage } from "../../lib/convert.js";
+import { applyPostHoc, contentText, deltaMessages, estimateTokens, flattenMessages, realUsage } from "../../lib/convert.ts";
 
 test("delta: tool results after the last assistant message ARE the delta", () => {
   // The multi-round tool loop — the shim's primary workload. Dropping the
@@ -98,7 +98,7 @@ test("realUsage: real counts pass through incl. cached tokens", () => {
   const u = realUsage({ inputTokens: 100, outputTokens: 20, totalTokens: 120, cachedReadTokens: 80 }, 1, 1);
   assert.equal(u.prompt_tokens, 100);
   assert.equal(u.completion_tokens, 20);
-  assert.equal(u.prompt_tokens_details.cached_tokens, 80);
+  assert.equal(u.prompt_tokens_details!.cached_tokens, 80);
   assert.equal(u.estimated, undefined);
 });
 

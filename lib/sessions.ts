@@ -10,19 +10,33 @@
 
 import path from "node:path";
 import fs from "node:fs";
-import { DATA_DIR, SESSION_TTL_MS } from "./config.js";
+import { DATA_DIR, SESSION_TTL_MS } from "./config.ts";
+import type { AcpClient } from "./acp.ts";
 
-/** key -> { sessionId, hasHistory, busy, touched, client, restored } */
-export const sessions = new Map();
+export interface SessionEntry {
+  sessionId: string | null;
+  /** True once the CLI-side session holds prior turns. */
+  hasHistory?: boolean;
+  /** Serialize concurrent prompts per conversation. */
+  busy?: Promise<unknown>;
+  touched: number;
+  /** Set when the entry was restored from disk after a shim restart. */
+  restored?: boolean;
+  client?: AcpClient;
+}
+
+/** key -> session bookkeeping entry */
+export const sessions = new Map<string, SessionEntry>();
 
 const sessionsPath = path.join(DATA_DIR, "sessions.json");
 try {
-  for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(sessionsPath, "utf8")))) {
+  const stored = JSON.parse(fs.readFileSync(sessionsPath, "utf8")) as Record<string, { sessionId?: string; touched?: number }>;
+  for (const [k, v] of Object.entries(stored)) {
     if (v?.sessionId) sessions.set(k, { sessionId: v.sessionId, hasHistory: true, touched: v.touched ?? Date.now(), restored: true });
   }
 } catch { /* fresh store */ }
 
-let persistTimer = null;
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
 /** Debounced best-effort write of the session map (500ms). */
 export function persistSessions() {
   if (persistTimer) return;
@@ -42,7 +56,7 @@ export function persistSessions() {
 }
 
 /** Fetch-or-create the bookkeeping entry for a conversation key. */
-export function getSession(key) {
+export function getSession(key: string): SessionEntry {
   let s = sessions.get(key);
   if (!s) {
     s = { sessionId: null, touched: Date.now() };
@@ -69,6 +83,6 @@ setInterval(() => {
  * a parallel conversation instead of silently reconfiguring the shared one.
  * Newline-separated — none of the components can contain newlines.
  */
-export function sessionKey(model, thought, speed, mode, convKey) {
+export function sessionKey(model: string, thought: string | null, speed: string | null, mode: string, convKey: string): string {
   return `${model}\n${thought ?? ""}\n${speed ?? ""}\n${mode}\n${convKey}`;
 }

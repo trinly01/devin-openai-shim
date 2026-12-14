@@ -22,28 +22,93 @@
 //    enforcing the read-only contract at the protocol level too.
 
 import readline from "node:readline";
-import { spawnDevin, authRemedy, isAuthError } from "./cli.js";
-import { closestLevel, decomposeModelUid } from "./models.js";
-import { ACP_CWD, READONLY_CONFIG, REPO_ROOT, TIMEOUT_MS } from "./config.js";
+import type { Readable } from "node:stream";
+import { spawnDevin, authRemedy, isAuthError } from "./cli.ts";
+import { closestLevel, decomposeModelUid } from "./models.ts";
+import { ACP_CWD, READONLY_CONFIG, REPO_ROOT, TIMEOUT_MS } from "./config.ts";
+import type { AcpUsage } from "./types.ts";
+
+// --- Wire shapes (JSON-RPC over newline-delimited stdio) -------------------
+
+/** Structural minimum of a spawned process — satisfied by real child
+ * processes and the integration test's fake alike. */
+export interface ProcLike {
+  stdin: { write(s: string): unknown };
+  stdout: Readable;
+  killed: boolean;
+  kill(): unknown;
+  on(event: string, fn: () => void): unknown;
+}
+
+export type SpawnImpl = (args: string[], opts: object) => ProcLike;
+
+interface PendingEntry {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+}
+
+export type ChunkHandler = (kind: "text" | "thought", text: string) => void;
+
+export interface ConfigOptionValue {
+  value: string;
+  _meta?: Record<string, unknown>;
+}
+
+export interface ConfigOption {
+  id: string;
+  type?: string;
+  options?: ConfigOptionValue[];
+}
+
+export interface ModelOptionMeta {
+  supportsImages: boolean;
+}
+
+interface JsonRpcFrame {
+  id?: number;
+  method?: string;
+  params?: { sessionId?: string; update?: { sessionUpdate?: string; content?: { text?: string } } };
+  result?: unknown;
+  error?: { code?: number; message?: string; data?: string };
+}
+
+export interface SessionConfig {
+  mode: string;
+  baseModel: string | null;
+  thought: string | null;
+  speed: string | null;
+}
+
+export interface PromptResult {
+  usage?: AcpUsage | null;
+  [key: string]: unknown;
+}
+
+export interface CancelHandle {
+  cancel?: (() => void) | null;
+}
 
 export class AcpClient {
+  private spawnModel: string | null;
+  private spawnImpl: SpawnImpl;
+  private proc: ProcLike | null = null;
+  private nextId = 1;
+  private pending = new Map<number, PendingEntry>();
+  private chunkHandlers = new Map<string, ChunkHandler>();
+  private ready: Promise<unknown> | null = null;
+  /** Map(baseUid -> meta) captured from the first session's configOptions. */
+  modelOptions: Map<string, ModelOptionMeta> | null = null;
+  private capturing: Promise<Map<string, ModelOptionMeta> | null> | null = null;
+
   /**
-   * @param {string|null} spawnModel - null → shared process (per-session
-   *   model selection); a uid → dedicated process pinned via `--model`.
-   * @param {{spawn?: Function}} [deps] - test hook: override the process
-   *   spawner (integration tests inject the fake CLI here). Production
-   *   callers never pass this.
+   * @param spawnModel - null → shared process (per-session model
+   *   selection); a uid → dedicated process pinned via `--model`.
+   * @param deps - test hook: override the process spawner (integration
+   *   tests inject the fake CLI here). Production callers never pass this.
    */
-  constructor(spawnModel, deps = {}) {
+  constructor(spawnModel: string | null, deps: { spawn?: SpawnImpl } = {}) {
     this.spawnModel = spawnModel;
-    this.spawnImpl = deps.spawn ?? ((args, opts) => spawnDevin(args, opts));
-    this.proc = null;
-    this.nextId = 1;
-    this.pending = new Map(); // id -> {resolve, reject}
-    this.chunkHandlers = new Map(); // sessionId -> fn(kind, text)
-    this.ready = null;
-    this.modelOptions = null; // Map(baseUid -> {supportsImages}) captured from first session
-    this.capturing = null;
+    this.spawnImpl = deps.spawn ?? ((args, opts) => spawnDevin(args, opts) as unknown as ProcLike);
   }
 
   args() {
@@ -53,8 +118,8 @@ export class AcpClient {
     return a;
   }
 
-  ensureStarted() {
-    if (this.proc && !this.proc.killed) return this.ready;
+  ensureStarted(): Promise<unknown> {
+    if (this.proc && !this.proc.killed && this.ready) return this.ready;
     this.proc = this.spawnImpl(this.args(), { cwd: REPO_ROOT, stdio: ["pipe", "pipe", "inherit"] });
     const rl = readline.createInterface({ input: this.proc.stdout });
     rl.on("line", (line) => this.onLine(line));
@@ -71,8 +136,8 @@ export class AcpClient {
     return this.ready;
   }
 
-  onLine(line) {
-    let msg;
+  private onLine(line: string): void {
+    let msg: JsonRpcFrame;
     try { msg = JSON.parse(line); } catch { return; }
     if (msg.id !== undefined && (msg.result !== undefined || msg.error !== undefined)) {
       const p = this.pending.get(msg.id);
@@ -84,10 +149,10 @@ export class AcpClient {
     }
     if (msg.method === "session/update") {
       const { sessionId, update } = msg.params ?? {};
-      const kind = update?.sessionUpdate === "agent_thought_chunk" ? "thought"
+      const kind: "text" | "thought" | null = update?.sessionUpdate === "agent_thought_chunk" ? "thought"
         : update?.sessionUpdate === "agent_message_chunk" ? "text" : null;
-      if (kind && update.content?.text) {
-        this.chunkHandlers.get(sessionId)?.(kind, update.content.text);
+      if (kind && update?.content?.text) {
+        if (sessionId) this.chunkHandlers.get(sessionId)?.(kind, update.content.text);
       }
       return; // config_option_update/session_info_update/usage_update/… are informational
     }
@@ -110,7 +175,7 @@ export class AcpClient {
     // model options are process-stable (account catalog) — keep the cache.
   }
 
-  request(method, params) {
+  private request(method: string, params?: unknown): Promise<unknown> {
     return new Promise((resolve, reject) => {
       if (!this.proc || this.proc.killed) return reject(new Error("acp process not running"));
       const id = this.nextId++;
@@ -125,7 +190,7 @@ export class AcpClient {
     });
   }
 
-  notify(method, params) {
+  private notify(method: string, params?: unknown): void {
     try {
       if (this.proc && !this.proc.killed) {
         this.proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
@@ -135,15 +200,15 @@ export class AcpClient {
 
   // The catalog of session-selectable base models, captured lazily from the
   // first session's configOptions. Resolves once known; waiters queue until then.
-  async ensureModelOptions() {
+  async ensureModelOptions(): Promise<Map<string, ModelOptionMeta> | null> {
     if (this.modelOptions) return this.modelOptions;
     if (this.capturing) return this.capturing;
     this.capturing = (async () => {
       try {
         await this.ensureStarted(); // session/new before initialize is a protocol error
-        const res = await this.request("session/new", { cwd: ACP_CWD, mcpServers: [] });
+        const res = (await this.request("session/new", { cwd: ACP_CWD, mcpServers: [] })) as { sessionId?: string; configOptions?: ConfigOption[] } | undefined;
         this.captureModelOptions(res?.configOptions);
-        this.notify("session/close", { sessionId: res.sessionId });
+        if (res?.sessionId) this.notify("session/close", { sessionId: res.sessionId });
       } catch { /* next caller retries */ }
       this.capturing = null;
       return this.modelOptions;
@@ -151,7 +216,7 @@ export class AcpClient {
     return this.capturing;
   }
 
-  captureModelOptions(configOptions) {
+  private captureModelOptions(configOptions?: ConfigOption[]): void {
     if (this.modelOptions || !configOptions) return;
     const modelOpt = configOptions.find((o) => o.id === "model");
     if (!modelOpt?.options?.length) return;
@@ -164,25 +229,25 @@ export class AcpClient {
   // model first (thought/speed options are model-dependent), then thought
   // level, speed, and finally the persona mode. Each setter soft-fails —
   // a dimension the CLI rejects never sinks the session.
-  async newSession({ mode, baseModel, thought, speed }) {
+  async newSession({ mode, baseModel, thought, speed }: SessionConfig): Promise<string> {
     await this.ensureStarted();
     try {
-      const res = await this.request("session/new", { cwd: ACP_CWD, mcpServers: [] });
+      const res = (await this.request("session/new", { cwd: ACP_CWD, mcpServers: [] })) as { sessionId: string; configOptions?: ConfigOption[] };
       const sid = res.sessionId;
       this.captureModelOptions(res?.configOptions);
-      let opts = res?.configOptions ?? [];
-      const setOne = async (configId, value) => {
+      let opts: ConfigOption[] = res?.configOptions ?? [];
+      const setOne = async (configId: string, value: string | null): Promise<void> => {
         if (value == null) return;
         const opt = opts.find((o) => o.id === configId);
         if (!opt) return;
-        let v = value;
+        let v: string | null = value;
         if (configId === "thought_level") {
           v = closestLevel(value, opt.options?.map((o) => o.value));
           if (!v) return;
         }
         if (opt.type === "select" && opt.options?.length && !opt.options.some((o) => o.value === v)) return;
         try {
-          const r = await this.request("session/set_config_option", { sessionId: sid, configId, value: v });
+          const r = (await this.request("session/set_config_option", { sessionId: sid, configId, value: v })) as { configOptions?: ConfigOption[] } | undefined;
           if (r?.configOptions) opts = r.configOptions;
         } catch { /* invalid for this model/account — leave the default */ }
       };
@@ -192,7 +257,7 @@ export class AcpClient {
       await setOne("mode", mode);
       return sid;
     } catch (e) {
-      if (isAuthError(e)) throw new Error(authRemedy(e));
+      if (isAuthError(e)) throw new Error(authRemedy(e as Error));
       throw e;
     }
   }
@@ -200,7 +265,7 @@ export class AcpClient {
   // Restore a persisted session into this process. Returns true when the
   // session is usable. Replayed history chunks are inert — chunk handlers
   // are only registered during prompt().
-  async loadSession(sessionId) {
+  async loadSession(sessionId: string): Promise<boolean> {
     await this.ensureStarted();
     try {
       await this.request("session/load", { sessionId, cwd: ACP_CWD, mcpServers: [] });
@@ -210,11 +275,18 @@ export class AcpClient {
     }
   }
 
-  closeSession(sessionId) {
+  /** Tear down the underlying process — test/cleanup use. */
+  dispose(): void {
+    this.proc?.kill();
+    this.proc = null;
+    this.ready = null;
+  }
+
+  closeSession(sessionId: string): void {
     this.notify("session/close", { sessionId });
   }
 
-  cancelTurn(sessionId) {
+  cancelTurn(sessionId: string): void {
     this.notify("session/cancel", { sessionId });
   }
 
@@ -222,11 +294,11 @@ export class AcpClient {
   // the raw result (includes real token usage); invokes onChunk per text
   // delta. ctrl.cancel is armed while the turn runs — call it to abort the
   // turn server-side (e.g. the HTTP client disconnected).
-  async prompt(sessionId, blocks, onChunk, ctrl) {
+  async prompt(sessionId: string, blocks: unknown[], onChunk?: ChunkHandler | null, ctrl?: CancelHandle | null): Promise<PromptResult | undefined> {
     if (onChunk) this.chunkHandlers.set(sessionId, onChunk);
     if (ctrl) ctrl.cancel = () => this.cancelTurn(sessionId);
     try {
-      return await this.request("session/prompt", { sessionId, prompt: blocks });
+      return (await this.request("session/prompt", { sessionId, prompt: blocks })) as PromptResult | undefined;
     } finally {
       this.chunkHandlers.delete(sessionId);
       if (ctrl) ctrl.cancel = null;
@@ -240,19 +312,26 @@ export class AcpClient {
 // ---------------------------------------------------------------------------
 
 export const sharedClient = new AcpClient(null);
-const dedicatedClients = new Map(); // uid -> AcpClient (spawned with --model uid)
+const dedicatedClients = new Map<string, AcpClient>(); // uid -> AcpClient (spawned with --model uid)
+
+export interface Serving {
+  client: AcpClient;
+  /** Null when the process itself pins the model (no per-session switch). */
+  base: string | null;
+  thought?: string;
+  speed?: string;
+}
 
 /**
  * Resolve which process serves a model and in what shape. Awaiting the
  * shared process's model-options capture — cheap, one bootstrap session at
  * startup. Returns { client, base, thought?, speed? } where base null means
  * the process itself pins the model (no per-session switch).
- * @param {string} uid
  */
-export async function servingFor(uid) {
+export async function servingFor(uid: string): Promise<Serving> {
   const opts = await sharedClient.ensureModelOptions().catch(() => null);
   const decomposed = opts ? decomposeModelUid(uid, new Set(opts.keys())) : null;
-  if (decomposed) return { client: sharedClient, ...decomposed };
+  if (decomposed) return { client: sharedClient, base: decomposed.base, thought: decomposed.thought, speed: decomposed.speed };
   // Shared process can't select it — dedicated process pinned at spawn.
   let c = dedicatedClients.get(uid);
   if (!c) { c = new AcpClient(uid); dedicatedClients.set(uid, c); }

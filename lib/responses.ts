@@ -4,19 +4,26 @@
 // previous_response_id chaining and background polling rely on).
 
 import crypto from "node:crypto";
-import { parseToolCalls, stripToolJson } from "./tools.js";
-import { applyPostHoc, estimateTokens } from "./convert.js";
-import { generateImage } from "./images.js";
-import { DEVIN_MODEL } from "./config.js";
+import type { AcpUsage, ChatBody, Message } from "./types.ts";
+import { parseToolCalls, stripToolJson } from "./tools.ts";
+import { applyPostHoc, estimateTokens } from "./convert.ts";
+import { generateImage } from "./images.ts";
+import { DEVIN_MODEL } from "./config.ts";
 
-export const rid = (p) => `${p}_${crypto.randomBytes(12).toString("hex")}`;
+export const rid = (p: string): string => `${p}_${crypto.randomBytes(12).toString("hex")}`;
 
 // resp_id -> { convKey, response }, bounded FIFO — chaining + polling state.
-export const respStore = new Map();
-export function respStoreSet(id, convKey, response) {
+// Response objects are dynamic wire shapes — permissive typing at the boundary.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type ResponseObject = any;
+export const respStore = new Map<string, { convKey?: string; response?: ResponseObject }>();
+export function respStoreSet(id: string, convKey?: string, response?: ResponseObject): void {
   const prev = respStore.get(id);
   respStore.set(id, { convKey: convKey ?? prev?.convKey, response: response ?? prev?.response });
-  if (respStore.size > 500) respStore.delete(respStore.keys().next().value);
+  if (respStore.size > 500) {
+    const first = respStore.keys().next().value;
+    if (first !== undefined) respStore.delete(first);
+  }
 }
 
 /**
@@ -25,17 +32,20 @@ export function respStoreSet(id, convKey, response) {
  * mapped onto chat content parts), function_call/function_call_output pairs.
  * reasoning/web_search_call/etc. items carry no text — skipped.
  */
-export function responsesInputToMessages(input) {
+export function responsesInputToMessages(input: unknown): Message[] {
   if (typeof input === "string") return [{ role: "user", content: input }];
-  const msgs = [];
-  for (const it of input ?? []) {
+  const msgs: Message[] = [];
+  // Responses input items are a wide union — handled dynamically.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const items = input as any[];
+  for (const it of items ?? []) {
     if (it.role && it.type === undefined) { // plain chat-style {role, content}
       msgs.push({ role: it.role, content: it.content });
       continue;
     }
     if (it.type === "message") {
       const parts = Array.isArray(it.content) ? it.content : [{ text: String(it.content) }];
-      const content = parts.map((p) => {
+      const content = parts.map((p: { type?: string; image_url?: string; file_data?: string; filename?: string; text?: string }) => {
         if (p.type === "input_image" && p.image_url) return { type: "image_url", image_url: { url: p.image_url } };
         if (p.type === "input_file" && p.file_data) return { type: "file", file: { file_data: p.file_data, filename: p.filename } };
         return { type: "text", text: p.text ?? "" };
@@ -54,7 +64,7 @@ export function responsesInputToMessages(input) {
  * If the model called the emulated image_generation built-in, swap the
  * function_call item for a real image_generation_call (SVG pipeline result).
  */
-export async function resolveBuiltinCalls(normBody, final) {
+export async function resolveBuiltinCalls(normBody: ChatBody & { __imageGen?: boolean }, final: ResponseObject): Promise<ResponseObject> {
   const last = final.output[final.output.length - 1];
   if (!normBody.__imageGen || last?.type !== "function_call" || last.name !== "image_generation") return final;
   try {
@@ -73,7 +83,7 @@ export async function resolveBuiltinCalls(normBody, final) {
  * become their own function_call output item; narration around the call JSON
  * is salvaged as output_text alongside them.
  */
-export function buildResponse(id, text, body, usage, status = "completed", thought = "") {
+export function buildResponse(id: string, text: string, body: ChatBody, usage: AcpUsage | null | undefined, status = "completed", thought = ""): ResponseObject {
   const parsed = body.tools?.length ? parseToolCalls(text, body.tools) : null;
   const calls = parsed?.calls?.length ? parsed.calls : null;
   const clean = calls ? stripToolJson(text) : applyPostHoc(text, body);
@@ -113,8 +123,21 @@ export function buildResponse(id, text, body, usage, status = "completed", thoug
  * native tools via a hint; the rest are accepted but have no backend
  * equivalent (code_interpreter/local_shell need exec — denied by policy).
  */
-export function normalizeResponsesRequest(body, sessionHeader) {
-  let convKey;
+export interface ResponsesBody extends ChatBody {
+  previous_response_id?: string;
+  instructions?: string;
+  input?: unknown;
+  store?: boolean;
+  reasoning?: { effort?: string };
+  text?: { format?: { type?: string; name?: string; schema?: unknown; strict?: boolean } };
+}
+
+/** The hybrid body the generation layer consumes — chat fields plus a few
+ * Responses-only carry-throughs (store/metadata/previous_response_id). */
+export type NormalizedBody = ChatBody & Record<string, unknown>;
+
+export function normalizeResponsesRequest(body: ResponsesBody, sessionHeader?: string): { convKey: string; normBody: NormalizedBody; error?: undefined } | { error: string; convKey?: undefined; normBody?: undefined } {
+  let convKey: string | undefined;
   if (body.previous_response_id) {
     const prev = respStore.get(body.previous_response_id);
     if (!prev) return { error: `previous_response_id '${body.previous_response_id}' not found` };
@@ -122,13 +145,13 @@ export function normalizeResponsesRequest(body, sessionHeader) {
   } else {
     convKey = `resp:${body.user ?? sessionHeader ?? crypto.randomUUID()}`;
   }
-  const fnTools = [], builtinNotes = [];
+  const fnTools: import("./types.ts").Tool[] = [], builtinNotes: string[] = [];
   let hasImageGen = false;
   for (const t of body.tools ?? []) {
     if (t.type === "image_generation") { hasImageGen = true; continue; }
     if (t.type === "web_search" || t.type === "web_search_preview") { builtinNotes.push("live web search and URL fetching"); continue; }
     if (t.type === "function") {
-      fnTools.push(t.function ? t : { type: "function", function: { name: t.name, description: t.description, parameters: t.parameters, strict: t.strict } });
+      fnTools.push(t.function ? t : { type: "function", function: { name: t.name as string, description: t.description as string, parameters: t.parameters } });
     }
     // file_search/code_interpreter/local_shell/computer_use/mcp etc: dropped —
     // no honest backend equivalent under the read-only policy.
@@ -166,5 +189,5 @@ export function normalizeResponsesRequest(body, sessionHeader) {
         ? { type: "json_schema", json_schema: { name: body.text.format.name ?? "response", schema: body.text.format.schema ?? {}, strict: body.text.format.strict ?? true } }
         : undefined,
   };
-  return { convKey, normBody };
+  return { convKey: convKey!, normBody: normBody as NormalizedBody };
 }

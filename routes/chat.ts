@@ -9,16 +9,18 @@
 // unaffected (reasoning never contains call JSON).
 
 import crypto from "node:crypto";
-import { resolveModel } from "../lib/catalog.js";
-import { generateOne, runChatCompletion, buildChoice, normalizeLegacyTools } from "../lib/generate.js";
-import { createStreamGuard } from "../lib/tools.js";
-import { realUsage, estimateTokens } from "../lib/convert.js";
-import { armDisconnectCancel, cfFlush, openaiError, sseBegin } from "../lib/http.js";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { ChatBody } from "../lib/types.ts";
+import { resolveModel } from "../lib/catalog.ts";
+import { generateOne, runChatCompletion, buildChoice, normalizeLegacyTools } from "../lib/generate.ts";
+import { createStreamGuard } from "../lib/tools.ts";
+import { realUsage, estimateTokens } from "../lib/convert.ts";
+import { armDisconnectCancel, cfFlush, openaiError, sseBegin } from "../lib/http.ts";
 
-export default function chatRoutes(app) {
-  app.post("/v1/chat/completions", async (req, reply) => {
-    const body = req.body ?? {};
-    body.__sessionHeader = req.headers["x-session-id"];
+export default function chatRoutes(app: FastifyInstance) {
+  app.post("/v1/chat/completions", async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = (req.body ?? {}) as ChatBody;
+    body.__sessionHeader = req.headers["x-session-id"] as string | undefined;
     if (!Array.isArray(body.messages) || body.messages.length === 0) {
       return openaiError(reply, 400, "messages is required and must be a non-empty array");
     }
@@ -36,7 +38,7 @@ export default function chatRoutes(app) {
         const res = sseBegin(reply);
         const id = `chatcmpl-${crypto.randomBytes(12).toString("hex")}`;
         const created = Math.floor(Date.now() / 1000);
-        const send = (delta, finish = null) =>
+        const send = (delta: Record<string, unknown>, finish: string | null = null) =>
           res.write(`data: ${JSON.stringify({
             id, object: "chat.completion.chunk", created, model: body.model,
             choices: [{ index: 0, delta, finish_reason: finish }],
@@ -83,10 +85,11 @@ export default function chatRoutes(app) {
     } catch (e) {
       state.inFlight = false;
       if (heartbeat) clearInterval(heartbeat);
+      const err = e as Error;
       if (reply.raw.headersSent || reply.raw.destroyed) {
-        return reply.raw.end(JSON.stringify({ error: { message: e.message, type: "upstream_error", param: null, code: null } }));
+        return reply.raw.end(JSON.stringify({ error: { message: err.message, type: "upstream_error", param: null, code: null } }));
       }
-      return openaiError(reply, 502, e.message, "upstream_error");
+      return openaiError(reply, 502, err.message, "upstream_error");
     }
   });
 }

@@ -10,14 +10,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-const read = (f) => JSON.parse(fs.readFileSync(path.join(ROOT, f), "utf8"));
+const read = (f: string) => JSON.parse(fs.readFileSync(path.join(ROOT, f), "utf8"));
 
 test("devin-safe.json: local machine stays read-only", () => {
   const p = read("devin-safe.json").permissions;
   // The core contract: no shell execution, no writes, no edits. Ever.
   assert.ok(p.deny.includes("exec"), "exec must be denied");
   assert.ok(p.deny.includes("edit"), "edit must be denied");
-  assert.ok(p.deny.some((r) => /^Write\(/.test(r)), "Write must be denied");
+  assert.ok(p.deny.some((r: string) => /^Write\(/.test(r)), "Write must be denied");
   // Nothing in the allow list may re-open execution or writes.
   for (const rule of p.allow) {
     assert.ok(!/^exec/i.test(rule), `allow rule reopens exec: ${rule}`);
@@ -35,7 +35,7 @@ test("devin-safe.json: remote tools are allowed (MCP/web) — the safe/readonly 
 test("devin-readonly.json: additionally denies remote tools", () => {
   const p = read("devin-readonly.json").permissions;
   assert.ok(p.deny.includes("mcp__*"), "readonly must deny MCP");
-  assert.ok(p.deny.some((r) => /^Fetch\(/.test(r)), "readonly must deny fetch");
+  assert.ok(p.deny.some((r: string) => /^Fetch\(/.test(r)), "readonly must deny fetch");
   assert.ok(!p.allow.includes("mcp__*"), "readonly must not allow MCP");
 });
 
@@ -49,13 +49,13 @@ test(".env is gitignored and never committed", () => {
 test("no API keys or tokens hardcoded in source files", () => {
   // Scan tracked source for high-entropy key-shaped literals. The shim reads
   // keys from env exclusively — a match here is a leak.
-  const sources = [];
-  const walk = (dir) => {
+  const sources: string[] = [];
+  const walk = (dir: string): void => {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       if (["node_modules", ".git", ".data"].includes(e.name)) continue;
       const p = path.join(dir, e.name);
       if (e.isDirectory()) walk(p);
-      else if (/\.(js|mjs|json)$/.test(e.name) && !e.name.startsWith("devin-") && e.name !== "package-lock.json") sources.push(p);
+      else if (/\.(js|mjs|ts|json)$/.test(e.name) && !e.name.startsWith("devin-") && e.name !== "package-lock.json") sources.push(p);
     }
   };
   walk(ROOT);

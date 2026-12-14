@@ -5,16 +5,18 @@
 // Knows nothing about HTTP — routes adapt it to Fastify.
 
 import crypto from "node:crypto";
-import { servingFor } from "./acp.js";
-import { getSession, persistSessions, sessionKey } from "./sessions.js";
-import { runDevinPrint } from "./print.js";
-import { resolveModel } from "./catalog.js";
-import { effortToThought } from "./models.js";
-import { parseToolCalls, stripToolJson, toolsPreamble } from "./tools.js";
-import { applyPostHoc, deltaMessages, estimateTokens, flattenMessages } from "./convert.js";
-import { messagesToBlocks } from "./blocks.js";
-import { authRemedy, isAuthError } from "./cli.js";
-import { ACP_MODE, ACP_TOOLS_MODE, DEVIN_MODEL, TRANSPORT } from "./config.js";
+import type { AcpUsage, ChatBody, Message } from "./types.ts";
+import { servingFor } from "./acp.ts";
+import { getSession, persistSessions, sessionKey } from "./sessions.ts";
+import { runDevinPrint } from "./print.ts";
+import { resolveModel } from "./catalog.ts";
+import { effortToThought } from "./models.ts";
+import { parseToolCalls, stripToolJson, toolsPreamble } from "./tools.ts";
+import type { CancelHandle, ChunkHandler } from "./acp.ts";
+import { applyPostHoc, deltaMessages, estimateTokens, flattenMessages } from "./convert.ts";
+import { messagesToBlocks } from "./blocks.ts";
+import { authRemedy, isAuthError } from "./cli.ts";
+import { ACP_MODE, ACP_TOOLS_MODE, DEVIN_MODEL, TRANSPORT } from "./config.ts";
 
 /**
  * The core conversation driver: prompts the ACP session keyed by the
@@ -26,15 +28,28 @@ import { ACP_MODE, ACP_TOOLS_MODE, DEVIN_MODEL, TRANSPORT } from "./config.js";
  * daemon-backed store — reattach once via session/load; a genuinely gone
  * session falls through to a fresh one with the flattened transcript.
  *
- * @param {string} model - resolved catalog uid
- * @param {string} convKey - conversation key (user / x-session-id / synthetic)
- * @param {Array} messages - OpenAI messages (already preamble-injected)
- * @param {(kind: string, text: string) => void} [onChunk] - stream callback
- * @param {string} mode - ACP persona mode
- * @param {{thought?: string, speed?: string}} dims - per-session dimensions
- * @param {{cancel?: Function}} [ctrl] - cancellation handle, armed per turn
  */
-export async function acpChat(model, convKey, messages, onChunk, mode = ACP_MODE, dims = {}, ctrl = null) {
+export interface GenerationDims {
+  thought?: string | null;
+  speed?: string | null;
+}
+
+export interface GenerationResult {
+  text: string;
+  thought: string;
+  usage: AcpUsage | null;
+  model?: string;
+}
+
+export async function acpChat(
+  model: string,
+  convKey: string,
+  messages: Message[],
+  onChunk?: ChunkHandler | null,
+  mode: string = ACP_MODE,
+  dims: GenerationDims = {},
+  ctrl: CancelHandle | null = null,
+): Promise<GenerationResult> {
   const thought = dims.thought ?? null;
   const speed = dims.speed ?? null;
   const key = sessionKey(model, thought, speed, mode, convKey);
@@ -67,7 +82,7 @@ export async function acpChat(model, convKey, messages, onChunk, mode = ACP_MODE
     const delta = s.hasHistory ? deltaMessages(messages) : messages;
     const blocks = delta.length ? await messagesToBlocks(delta) : await messagesToBlocks(messages);
     let acc = "", thought_acc = "";
-    const cb = (kind, t) => {
+    const cb: ChunkHandler = (kind, t) => {
       if (kind === "thought") thought_acc += t; else acc += t;
       onChunk?.(kind, t);
     };
@@ -78,7 +93,7 @@ export async function acpChat(model, convKey, messages, onChunk, mode = ACP_MODE
     } catch (e) {
       // Auth failure can't be fixed by recreating the session — kick the
       // login window and fail fast instead of a pointless replay.
-      if (isAuthError(e)) throw new Error(authRemedy(e));
+      if (isAuthError(e)) throw new Error(authRemedy(e as Error));
       // Session may have died with a restarted acp process — recreate once.
       s.sessionId = await client.newSession({ mode, baseModel: serving.base, thought, speed });
       s.hasHistory = false;
@@ -94,15 +109,15 @@ export async function acpChat(model, convKey, messages, onChunk, mode = ACP_MODE
 }
 
 // Legacy `functions`/`function_call` params → normalize to tools/tool_choice.
-export function normalizeLegacyTools(body) {
+export function normalizeLegacyTools(body: ChatBody): void {
   if (!body.tools?.length && body.functions?.length) {
     body.tools = body.functions.map((f) => ({ type: "function", function: f }));
   }
   if (body.tool_choice == null && body.function_call != null) {
     const fc = body.function_call;
-    body.tool_choice = typeof fc === "object" ? { type: "function", function: { name: fc.name } }
+    body.tool_choice = (typeof fc === "object" && fc) ? { type: "function", function: { name: fc.name } }
       : fc === "none" || fc === "auto" ? fc
-      : { type: "function", function: { name: fc } };
+      : { type: "function", function: { name: fc as string } };
   }
 }
 
@@ -113,9 +128,9 @@ export function normalizeLegacyTools(body) {
  * low/medium/high/xhigh/max and standard/ultrafast) for clients that want
  * them unmapped.
  */
-export function generationDims(body) {
+export function generationDims(body: ChatBody): GenerationDims {
   const thought = body.thought_level ?? effortToThought(body.reasoning_effort) ?? null;
-  const speed = ["standard", "ultrafast"].includes(body.speed) ? body.speed : null;
+  const speed = ["standard", "ultrafast"].includes(body.speed ?? "") ? body.speed : null;
   return { thought, speed };
 }
 
@@ -130,9 +145,10 @@ export function generationDims(body) {
  * Exactly one retry is ever attempted — a model that won't comply twice
  * passes through what it gave, degraded but honest.
  */
-export async function generateOne(body, onChunk, convKeyOverride, ctrl = null) {
-  const { model, error } = await resolveModel(body.model);
-  if (error) throw new Error(error);
+export async function generateOne(body: ChatBody, onChunk?: ChunkHandler | null, convKeyOverride?: string, ctrl: CancelHandle | null = null): Promise<GenerationResult> {
+  const resolved = await resolveModel(body.model);
+  if (resolved.error) throw new Error(resolved.error);
+  const model = resolved.model!;
   const convKey = convKeyOverride ?? body.user ?? body.__sessionHeader ?? crypto.randomUUID();
   const msgs = [...(body.messages ?? [])];
   if (body.tools?.length && body.tool_choice !== "none") {
@@ -152,14 +168,14 @@ export async function generateOne(body, onChunk, convKeyOverride, ctrl = null) {
   const dims = generationDims(body);
   const r = TRANSPORT === "acp"
     ? await acpChat(model, convKey, msgs, onChunk, mode, dims, ctrl)
-    : await runDevinPrint(flattenMessages(msgs), model).then((text) => ({ text, usage: null }));
+    : await runDevinPrint(flattenMessages(msgs), model).then((text): GenerationResult => ({ text, usage: null, thought: "" }));
 
   if (TRANSPORT === "acp" && wantsClientTools) {
     const parsed = parseToolCalls(r.text, body.tools);
-    const forcedName = typeof body.tool_choice === "object" ? body.tool_choice?.function?.name : null;
+    const forcedName = (typeof body.tool_choice === "object" && body.tool_choice) ? body.tool_choice.function?.name ?? null : null;
     const missingForced = forcedName && !(parsed?.calls ?? []).some((c) => c.function.name === forcedName);
     const declaredNames = (body.tools ?? []).filter((t) => t.type === "function").map((t) => t.function?.name).filter(Boolean);
-    let retryMsg = null;
+    let retryMsg: string | null = null;
     const names = declaredNames.length ? ` Valid functions: ${declaredNames.join(", ")}.` : "";
     const choiceRequired = forcedName || body.tool_choice === "required";
     if (!parsed) {
@@ -199,7 +215,7 @@ export async function generateOne(body, onChunk, convKeyOverride, ctrl = null) {
  * calls all surface (index-corrected); narration around the call JSON is
  * salvaged as message content per the OpenAI shape.
  */
-export function buildChoice(text, body, index = 0, thought = "") {
+export function buildChoice(text: string, body: ChatBody, index = 0, thought = "") {
   const parsed = body.tools?.length ? parseToolCalls(text, body.tools) : null;
   const calls = parsed?.calls?.length ? parsed.calls : null;
   const clean = calls ? stripToolJson(text) : applyPostHoc(text, body);
@@ -211,7 +227,7 @@ export function buildChoice(text, body, index = 0, thought = "") {
       ...(calls ? { tool_calls: calls } : {}),
       ...(thought ? { reasoning_content: thought } : {}),
     },
-    finish_reason: calls ? "tool_calls" : (body.max_tokens ?? body.max_completion_tokens) && clean.length >= (body.max_tokens ?? body.max_completion_tokens) * 4 ? "length" : "stop",
+    finish_reason: calls ? "tool_calls" : (body.max_tokens ?? body.max_completion_tokens) != null && clean.length >= ((body.max_tokens ?? body.max_completion_tokens)!) * 4 ? "length" : "stop",
   };
 }
 
@@ -219,7 +235,7 @@ export function buildChoice(text, body, index = 0, thought = "") {
  * Non-streaming core, shared by the chat route and the batch processor.
  * n>1 fans out onto independent sessions (each choice = one full agent run).
  */
-export async function runChatCompletion(body) {
+export async function runChatCompletion(body: ChatBody) {
   normalizeLegacyTools(body);
   const n = Math.min(Math.max(body.n ?? 1, 1), 4);
   const baseKey = body.user ?? body.__sessionHeader ?? `anon:${crypto.randomUUID()}`;

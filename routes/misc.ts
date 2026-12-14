@@ -3,14 +3,19 @@
 // with the OpenAI error shape instead of a silent 404 — clients probing
 // capabilities get an honest signal.
 
-import { openaiError, unsupported } from "../lib/http.js";
-import { EMB_KEY, EMB_UPSTREAM } from "../lib/config.js";
+import { openaiError, unsupported } from "../lib/http.ts";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { EMB_KEY, EMB_UPSTREAM } from "../lib/config.ts";
 
-export default function miscRoutes(app) {
+// Wire-boundary resources are dynamic shapes — permissive by design.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Rec = any;
+
+export default function miscRoutes(app: FastifyInstance) {
   // Embeddings — passthrough proxy. Devin exposes no embedding model; when
   // EMBEDDINGS_UPSTREAM is set (any OpenAI-compatible endpoint, e.g. Ollama
   // :11434/v1), requests proxy there verbatim. Otherwise honest 501.
-  app.post("/v1/embeddings", async (req, reply) => {
+  app.post("/v1/embeddings", async (req: FastifyRequest, reply: FastifyReply) => {
     if (!EMB_UPSTREAM) {
       return openaiError(reply, 501, "embeddings requires EMBEDDINGS_UPSTREAM (an OpenAI-compatible embeddings endpoint) — the Devin CLI exposes no embedding model", "unsupported_endpoint");
     }
@@ -23,7 +28,7 @@ export default function miscRoutes(app) {
       });
       return reply.code(r.status).send(await r.json());
     } catch (e) {
-      return openaiError(reply, 502, `embeddings upstream failed: ${e.message}`, "upstream_error");
+      return openaiError(reply, 502, `embeddings upstream failed: ${(e as Error).message}`, "upstream_error");
     }
   });
 

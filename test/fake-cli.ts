@@ -38,21 +38,25 @@ function configOptions() {
   ];
 }
 
-const sessions = new Map(); // sid -> { config: {}, setOrder: [], prompts }
+// The fake speaks dynamic JSON-RPC — loose records are the honest type here.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Rec = any;
+
+const sessions = new Map<string, Rec>(); // sid -> { config, setOrder, prompts }
 let initialized = false;
 let nextSid = 1;
-const inFlight = new Map(); // sid -> { timers: [], respond }
+const inFlight = new Map<string, Rec>(); // sid -> { timers, respond }
 
-const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
-const respond = (id, result) => send({ jsonrpc: "2.0", id, result });
-const respondError = (id, code, message) => send({ jsonrpc: "2.0", id, error: { code, message } });
+const send = (msg: Rec) => process.stdout.write(JSON.stringify(msg) + "\n");
+const respond = (id: number, result: Rec) => send({ jsonrpc: "2.0", id, result });
+const respondError = (id: number, code: number, message: string) => send({ jsonrpc: "2.0", id, error: { code, message } });
 
-function lastPromptText(blocks) {
+function lastPromptText(blocks: Rec[]): string {
   const texts = (blocks ?? []).filter((b) => b.type === "text").map((b) => b.text);
   return texts.join("\n");
 }
 
-function streamReply(sid, text, paceMs, onDone) {
+function streamReply(sid: string, text: string, paceMs: number, onDone: () => void) {
   // One thought chunk, then the reply in ~8-char pieces, as session/update
   // notifications — the exact kinds the shim consumes. Completion chains off
   // the LAST chunk (never a parallel timer) so ordering is guaranteed:
@@ -62,7 +66,7 @@ function streamReply(sid, text, paceMs, onDone) {
     jsonrpc: "2.0", method: "session/update",
     params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "fake-thought" } } },
   });
-  const pieces = [];
+  const pieces: string[] = [];
   for (let i = 0; i < text.length; i += 8) pieces.push(text.slice(i, i + 8));
   let at = 0;
   const step = () => {
@@ -155,7 +159,7 @@ rl.on("line", (line) => {
       // Exactly one response ever goes out per prompt — cancel, completion,
       // and probe-resolution all race through this guard.
       let responded = false;
-      const finish = (result) => {
+      const finish = (result: Rec) => {
         if (responded) return;
         responded = true;
         inFlight.delete(sid);
@@ -176,7 +180,7 @@ rl.on("line", (line) => {
           // it in fakeMeta. Fallback timer: a client that never answers the
           // probe still gets its prompt result.
           const probeId = `probe-${sid}`;
-          pendingProbes.set(probeId, (outcome) => complete({ refusalOutcome: outcome }));
+          pendingProbes.set(probeId, (outcome: Rec) => complete({ refusalOutcome: outcome }));
           send({ jsonrpc: "2.0", id: probeId, method: "fs/read_text_file", params: { path: "/etc/passwd" } });
           timers.push(setTimeout(() => {
             if (pendingProbes.delete(probeId)) complete({ refusalOutcome: "unanswered" });
@@ -185,7 +189,7 @@ rl.on("line", (line) => {
           complete();
         }
       });
-      inFlight.set(sid, { timers, respond: (r) => finish(r) });
+      inFlight.set(sid, { timers, respond: (r: Rec) => finish(r) });
       return;
     }
 

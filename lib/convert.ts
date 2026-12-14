@@ -1,5 +1,7 @@
-// lib/convert.js — PURE message/usage conversion. No I/O: every function is
+// lib/convert.ts — PURE message/usage conversion. No I/O: every function is
 // a deterministic mapping, unit-testable in milliseconds.
+
+import type { AcpUsage, ContentPart, Message, OpenAiUsage } from "./types.ts";
 //
 // These functions bridge two vocabularies: OpenAI chat-completions request
 // shape (roles, content parts, tool_calls) and the plain-text transcript
@@ -15,16 +17,14 @@
  * Tool-exchange fidelity: assistant tool calls are annotated with their call
  * id, and tool results repeat that id — on rounds 3+ the model must be able
  * to tell which result answers which call, or it misattributes them.
- * @param {Array} messages
- * @returns {string}
  */
-export function flattenMessages(messages) {
+export function flattenMessages(messages: Message[]): string {
   return messages
     .map((m) => {
       const content = contentText(m.content);
       if (m.role === "assistant" && m.tool_calls?.length) {
         const calls = m.tool_calls
-          .map((t) => `${t.function.name}(${t.function.arguments})${t.id ? ` id=${t.id}` : ""}`)
+          .map((t) => `${t.function?.name ?? "unknown"}(${t.function?.arguments ?? "{}"})${t.id ? ` id=${t.id}` : ""}`)
           .join(", ");
         return `ASSISTANT: ${content} [tool_calls: ${calls}]`;
       }
@@ -46,10 +46,8 @@ export function flattenMessages(messages) {
  * silently drops tool results and breaks the multi-round tool loop that is
  * the shim's primary workload. When no assistant message exists yet the
  * whole array is the delta (first turn).
- * @param {Array} messages
- * @returns {Array}
  */
-export function deltaMessages(messages) {
+export function deltaMessages(messages: Message[]): Message[] {
   for (let i = messages.length - 1; i >= 0; i--) {
     if (messages[i].role === "assistant") return messages.slice(i + 1);
   }
@@ -67,27 +65,29 @@ export function deltaMessages(messages) {
 /**
  * Extract text from a message content field regardless of shape (string or
  * OpenAI multi-part array). Pure convenience used across routes.
- * @param {string|Array|null|undefined} content
- * @returns {string}
  */
-export function contentText(content) {
+export function contentText(content: string | ContentPart[] | null | undefined): string {
   return Array.isArray(content)
-    ? content.filter((p) => p.type === "text").map((p) => p.text).join("\n")
+    ? content.filter((p) => p.type === "text").map((p) => p.text ?? "").join("\n")
     : content ?? "";
+}
+
+export interface PostHocOptions {
+  stop?: string | string[];
+  max_tokens?: number;
+  max_completion_tokens?: number;
+  max_output_tokens?: number;
 }
 
 /**
  * Apply the post-hoc output constraints the backend can't enforce natively:
  * `stop` sequences truncate at first match; max tokens truncate at ~4
  * chars/token (the CLI exposes no sampling or length controls).
- * @param {string} text
- * @param {{stop?: string|string[], max_tokens?: number, max_completion_tokens?: number, max_output_tokens?: number}} opts
- * @returns {string}
  */
-export function applyPostHoc(text, { stop, max_tokens, max_completion_tokens, max_output_tokens } = {}) {
+export function applyPostHoc(text: string, { stop, max_tokens, max_completion_tokens, max_output_tokens }: PostHocOptions = {}): string {
   const cap = max_tokens ?? max_completion_tokens ?? max_output_tokens;
   let out = text;
-  for (const s of [].concat(stop ?? [])) {
+  for (const s of [stop ?? []].flat()) {
     if (s) {
       const i = out.indexOf(s);
       if (i !== -1) out = out.slice(0, i);
@@ -101,17 +101,14 @@ export function applyPostHoc(text, { stop, max_tokens, max_completion_tokens, ma
 }
 
 /** Rough estimate (~4 chars/token) — used only where real counts are missing. */
-export const estimateTokens = (s) => Math.ceil((s ?? "").length / 4);
+export const estimateTokens = (s?: string | null): number => Math.ceil((s ?? "").length / 4);
 
 /**
  * ACP prompt-result usage -> OpenAI chat usage. Real counts (including
  * cached input tokens) pass through when the transport reports them;
  * otherwise fall back to estimates flagged `estimated: true`.
- * @param {{inputTokens:number,outputTokens:number,totalTokens:number,cachedReadTokens?:number}|null} u
- * @param {number} estPrompt
- * @param {number} estCompletion
  */
-export function realUsage(u, estPrompt, estCompletion) {
+export function realUsage(u: AcpUsage | null | undefined, estPrompt: number, estCompletion: number): OpenAiUsage {
   if (!u) {
     return { prompt_tokens: estPrompt, completion_tokens: estCompletion, total_tokens: estPrompt + estCompletion, estimated: true };
   }

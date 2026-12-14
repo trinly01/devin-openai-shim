@@ -3,16 +3,24 @@
 // directly; http(s) URLs are fetched shim-side, 15s/20MB caps). `file` parts
 // with text/* data decode inline as text. Anything else is dropped.
 //
-// NOTE: unlike lib/convert.js this module is effectful — remote image fetch
+// NOTE: unlike lib/convert.ts this module is effectful — remote image fetch
 // is network I/O. Everything else in it is deterministic conversion.
+
+import type { Message } from "./types.ts";
+
+/** ACP prompt content block (text or base64 image). */
+export interface ContentBlock {
+  type: string;
+  text?: string;
+  data?: string;
+  mimeType?: string;
+}
 
 /**
  * Resolve an image_url to base64 + mimeType. data: URLs decode inline;
  * http(s) URLs fetch with a 15s timeout and a 20MB cap.
- * @param {string} url
- * @returns {Promise<{data: string, mimeType: string}>}
  */
-export async function resolveImageUrl(url) {
+export async function resolveImageUrl(url: string): Promise<{ data: string; mimeType: string }> {
   const m = /^data:([^;,]+);base64,(.+)$/s.exec(url);
   if (m) return { data: m[2], mimeType: m[1] };
   const r = await fetch(url, { signal: AbortSignal.timeout(15_000) });
@@ -26,19 +34,17 @@ export async function resolveImageUrl(url) {
  * One OpenAI message -> ACP content blocks. Role prefixes mirror the
  * flattenMessages transcript format so primed and flattened history read
  * identically to the model. Tool calls/results carry their ids for pairing.
- * @param {object} m - OpenAI message
- * @returns {Promise<Array>} ACP content blocks
  */
-export async function messageToBlocks(m) {
-  const prefix = { system: "SYSTEM", user: "USER", assistant: "ASSISTANT", tool: "TOOL" }[m.role] ?? m.role.toUpperCase();
+export async function messageToBlocks(m: Message): Promise<ContentBlock[]> {
+  const prefix = ({ system: "SYSTEM", user: "USER", assistant: "ASSISTANT", tool: "TOOL" } as Record<string, string>)[m.role] ?? m.role.toUpperCase();
   const calls = m.role === "assistant" && m.tool_calls?.length
-    ? ` [tool_calls: ${m.tool_calls.map((t) => `${t.function.name}(${t.function.arguments})${t.id ? ` id=${t.id}` : ""}`).join(", ")}]`
+    ? ` [tool_calls: ${m.tool_calls.map((t) => `${t.function?.name ?? "unknown"}(${t.function?.arguments ?? "{}"})${t.id ? ` id=${t.id}` : ""}`).join(", ")}]`
     : "";
   if (typeof m.content === "string" || m.content == null) {
     const head = m.role === "tool" && m.tool_call_id ? `TOOL RESULT ${m.tool_call_id}:` : `${prefix}:`;
     return [{ type: "text", text: `${head} ${m.content ?? ""}${calls}` }];
   }
-  const blocks = [];
+  const blocks: ContentBlock[] = [];
   let first = true;
   const head = () => (first ? `${prefix}: ` : "");
   for (const p of m.content) {
@@ -62,8 +68,8 @@ export async function messageToBlocks(m) {
   return blocks;
 }
 
-export async function messagesToBlocks(messages) {
-  const out = [];
+export async function messagesToBlocks(messages: Message[]): Promise<ContentBlock[]> {
+  const out: ContentBlock[] = [];
   for (const m of messages) out.push(...await messageToBlocks(m));
   return out;
 }

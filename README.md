@@ -37,7 +37,7 @@ If `devin` isn't on PATH on Windows, use the bundled binary:
 | CLI binary | Auto-detected at startup: Devin Desktop bundle (via `%LOCALAPPDATA%`) → `devin` on PATH → set `DEVIN_BIN` for anything else | `devin` on PATH (standalone installer) — or set `DEVIN_BIN` |
 | Credentials | `%APPDATA%\devin\credentials.toml` | `~/.config/devin/credentials.toml` |
 | User config | `%APPDATA%\devin\config.json` | `~/.config/devin/config.json` |
-| Runtime | Node 18+ | Node 18+ |
+| Runtime | Node 24+ | Node 24+ |
 
 Install the CLI on macOS/Linux with:
 
@@ -77,13 +77,15 @@ npm test           # fast tier: unit + integration, seconds, zero tokens
 npm run test:e2e   # live tier (server must be running): full endpoint smoke
 ```
 
-The codebase is modular — `server.js` is a thin entry (~170 lines), backend
+The codebase is TypeScript run directly on Node 24+ type stripping — no
+build step, no emitted files, `tsc --noEmit` for checking. Modular —
+`server.ts` is a thin entry (~170 lines), backend
 logic lives in `lib/` (pure logic separated from I/O), HTTP adapters in
 `routes/`. **AGENTS.md is the repo map** — read it first when navigating or
 modifying. Test tiers: `test/unit/` exercises the pure logic in
-milliseconds; `test/integration.test.js` runs the ACP layer against
-`test/fake-cli.mjs` (a deterministic JSON-RPC playback CLI) covering failure
-modes the real CLI can't produce on demand; `test-e2e.mjs` is the live
+milliseconds; `test/integration.test.ts` runs the ACP layer against
+`test/fake-cli.ts` (a deterministic JSON-RPC playback CLI) covering failure
+modes the real CLI can't produce on demand; `test-e2e.ts` is the live
 ground-truth suite.
 
 To expose it beyond localhost, put it behind a tunnel/reverse proxy — keep

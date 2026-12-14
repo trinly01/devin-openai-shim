@@ -3,15 +3,20 @@
   "version": "0.4.0",
   "description": "OpenAI-compatible API shim over the Devin CLI (read-only, no local command execution)",
   "type": "module",
-  "main": "server.js",
+  "main": "server.ts",
   "scripts": {
-    "start": "node --env-file-if-exists=.env server.js",
-    "test": "node --test test/unit/*.test.js test/integration.test.js",
-    "test:unit": "node --test test/unit/*.test.js",
-    "test:integration": "node --test test/integration.test.js",
-    "test:e2e": "node test-e2e.mjs"
+    "start": "node --env-file-if-exists=.env server.ts",
+    "test": "node --test test/unit/*.test.ts test/integration.test.ts && tsc --noEmit",
+    "test:unit": "node --test test/unit/*.test.ts",
+    "test:integration": "node --test test/integration.test.ts",
+    "test:e2e": "node test-e2e.ts",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "fastify": "^5.12.9"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^6.0.3"
   }
 }

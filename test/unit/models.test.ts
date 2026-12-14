@@ -5,7 +5,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { closestLevel, decomposeModelUid, effortToThought, THOUGHT_RANK } from "../../lib/models.js";
+import { closestLevel, decomposeModelUid as decompose, effortToThought, THOUGHT_RANK } from "../../lib/models.ts";
+
+// Test convenience: the fixtures decompose real uids — never null.
+const decomposeModelUid = (uid: string, uids?: Set<string>) => decompose(uid, uids)!;
 
 // Representative slice of the real ACP base-model list (185 entries in prod).
 const BASE = new Set([
@@ -40,7 +43,7 @@ test("decompose: priority variants resolve to the -priority base entry", () => {
 test("decompose: xhigh must win over high — '-high' is a suffix of '-xhigh'", () => {
   const d = decomposeModelUid("swe-2-1-xhigh", BASE);
   assert.equal(d.thought, "xhigh");
-  assert.equal(d.base, "swe-2-1-medium");
+  assert.equal(d!.base, "swe-2-1-medium");
 });
 
 test("decompose: swe-2 family falls back to the -high base entry", () => {

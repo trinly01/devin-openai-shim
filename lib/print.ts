@@ -9,14 +9,19 @@
 // it after the subcommand too — unlike `devin acp`. The args order below is
 // the long-standing verified one; don't reorder without testing.
 
-import { spawnDevin, authRemedy, isAuthError } from "./cli.js";
-import { DEVIN_MODEL, MAX_CONCURRENT, READONLY_CONFIG, REPO_ROOT, TIMEOUT_MS } from "./config.js";
+import { spawnDevin, authRemedy, isAuthError } from "./cli.ts";
+import { DEVIN_MODEL, MAX_CONCURRENT, READONLY_CONFIG, REPO_ROOT, TIMEOUT_MS } from "./config.ts";
 
 // Concurrency limiter — print spawns a process per request, so unbounded
 // parallelism would mean unbounded processes.
 let running = 0;
-const queue = [];
-export function withSlot(fn) {
+interface QueueJob {
+  fn: () => Promise<string>;
+  resolve: (value: string) => void;
+  reject: (err: unknown) => void;
+}
+const queue: QueueJob[] = [];
+export function withSlot(fn: () => Promise<string>): Promise<string> {
   return new Promise((resolve, reject) => {
     queue.push({ fn, resolve, reject });
     drain();
@@ -24,7 +29,7 @@ export function withSlot(fn) {
 }
 function drain() {
   while (running < MAX_CONCURRENT && queue.length) {
-    const job = queue.shift();
+    const job = queue.shift()!;
     running++;
     job.fn().then(job.resolve, job.reject).finally(() => {
       running--;
@@ -40,10 +45,8 @@ export function printQueueStats() {
 
 /**
  * Run one print-mode turn. Resolves to the trimmed stdout text.
- * @param {string} prompt - flattened transcript
- * @param {string} [model]
  */
-export function runDevinPrint(prompt, model = DEVIN_MODEL) {
+export function runDevinPrint(prompt: string, model: string = DEVIN_MODEL): Promise<string> {
   return withSlot(
     () =>
       new Promise((resolve, reject) => {
@@ -59,8 +62,8 @@ export function runDevinPrint(prompt, model = DEVIN_MODEL) {
           child.kill();
           reject(new Error(`devin timed out after ${TIMEOUT_MS}ms`));
         }, TIMEOUT_MS);
-        child.stdout.on("data", (d) => (out += d));
-        child.stderr.on("data", (d) => (err += d));
+        child.stdout!.on("data", (d: Buffer) => (out += d));
+        child.stderr!.on("data", (d: Buffer) => (err += d));
         child.on("error", (e) => { clearTimeout(timer); reject(e); });
         child.on("close", (code) => {
           clearTimeout(timer);
@@ -70,8 +73,8 @@ export function runDevinPrint(prompt, model = DEVIN_MODEL) {
             reject(isAuthError(e) ? new Error(authRemedy(e)) : e);
           }
         });
-        child.stdin.on("error", () => {}); // EPIPE if the child exits early — close event reports it
-        child.stdin.end(prompt);
+        child.stdin!.on("error", () => {}); // EPIPE if the child exits early — close event reports it
+        child.stdin!.end(prompt);
       }),
   );
 }

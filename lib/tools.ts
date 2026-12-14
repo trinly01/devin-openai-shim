@@ -1,4 +1,4 @@
-// lib/tools.js — PURE tool-calling emulation logic. No I/O. This module is
+// lib/tools.ts — PURE tool-calling emulation logic. No I/O. This module is
 // the heart of the shim's primary workload: clients (OpenClaw, Directus,
 // agent frameworks) declare function tools and execute the calls themselves;
 // the agent's job is to emit correct call JSON, and this module's job is to
@@ -19,16 +19,14 @@
 //    lost or altered content.
 
 import crypto from "node:crypto";
+import type { Tool, ToolCall, ToolChoice } from "./types.ts";
 
 /**
  * Scan `text` starting at index `start` (which must be a `{`) for the end of
  * a balanced JSON object, respecting strings and escapes. Returns the index
  * one past the closing brace, or -1 when the object never closes.
- * @param {string} text
- * @param {number} start
- * @returns {number}
  */
-function scanJsonEnd(text, start) {
+function scanJsonEnd(text: string, start: number): number {
   let depth = 0, inStr = false, esc = false;
   for (let i = start; i < text.length; i++) {
     const ch = text[i];
@@ -48,15 +46,19 @@ function scanJsonEnd(text, start) {
   return -1;
 }
 
+export interface ToolJsonSpan {
+  json: string;
+  start: number;
+  end: number;
+}
+
 /**
  * Locate the first complete JSON object in `text` whose first key is
  * `tool_call` or `tool_calls`. Returns { json, start, end } or null when no
  * such object exists (including when one starts but never closes — the
  * caller treats that as plain content).
- * @param {string} text
- * @returns {{json: string, start: number, end: number}|null}
  */
-export function extractToolJson(text) {
+export function extractToolJson(text: string): ToolJsonSpan | null {
   const markerRe = /^\s*"tool_calls?"/;
   for (let i = 0; i < text.length; i++) {
     if (text[i] !== "{") continue;
@@ -68,13 +70,16 @@ export function extractToolJson(text) {
   return null;
 }
 
-/**
- * @typedef {Object} ParsedToolCalls
- * @property {Array} calls - OpenAI-shaped tool_calls (id/type/index/function)
- * @property {boolean} malformed - tool JSON was found but broken somehow
- * @property {string[]} problems - human-readable validation problems (repair hints)
- * @property {{start:number,end:number}} span - where the JSON sat in the source text
- */
+export interface ParsedToolCalls {
+  /** OpenAI-shaped tool_calls (id/type/index/function). */
+  calls: ToolCall[];
+  /** Tool JSON was found but broken somehow. */
+  malformed: boolean;
+  /** Human-readable validation problems (repair hints). */
+  problems: string[];
+  /** Where the JSON sat in the source text. */
+  span: { start: number; end: number };
+}
 
 /**
  * Parse the tool-call JSON out of a model reply. Returns null when the reply
@@ -85,28 +90,25 @@ export function extractToolJson(text) {
  *    missing/invalid fields, arguments that aren't valid JSON,
  *  - hallucinated function names pass through in `calls` but are noted in
  *    `problems` so the caller may choose a corrective turn.
- * @param {string} text - full model reply
- * @param {Array} [tools] - OpenAI tools array the client declared
- * @returns {ParsedToolCalls|null}
  */
-export function parseToolCalls(text, tools) {
+export function parseToolCalls(text: string, tools?: Tool[]): ParsedToolCalls | null {
   const found = extractToolJson(text);
   if (!found) return null;
-  const problems = [];
-  let parsed = null;
+  const problems: string[] = [];
+  let parsed: { tool_call?: unknown; tool_calls?: unknown };
   try {
     parsed = JSON.parse(found.json);
   } catch {
     return { calls: [], malformed: true, problems: ["tool-call JSON did not parse"], span: { start: found.start, end: found.end } };
   }
-  let rawCalls = [];
+  let rawCalls: Array<{ name?: unknown; arguments?: unknown } | null> = [];
   if (Array.isArray(parsed.tool_calls)) rawCalls = parsed.tool_calls;
-  else if (parsed.tool_call && typeof parsed.tool_call === "object") rawCalls = [parsed.tool_call];
+  else if (parsed.tool_call && typeof parsed.tool_call === "object") rawCalls = [parsed.tool_call as { name?: unknown; arguments?: unknown }];
   else {
     return { calls: [], malformed: true, problems: ["tool JSON had no usable tool_call/tool_calls payload"], span: { start: found.start, end: found.end } };
   }
   const declared = new Set((tools ?? []).filter((t) => t.type === "function").map((t) => t.function?.name));
-  const calls = [];
+  const calls: ToolCall[] = [];
   rawCalls.forEach((c, index) => {
     if (!c || typeof c.name !== "string" || !c.name) {
       problems.push(`call #${index + 1} is missing a function name`);
@@ -145,10 +147,8 @@ export function parseToolCalls(text, tools) {
  * Strip the tool-call JSON (and any surrounding whitespace) out of a reply,
  * leaving narration the model may have added around it. Used when content is
  * surfaced alongside/beside calls.
- * @param {string} text
- * @returns {string}
  */
-export function stripToolJson(text) {
+export function stripToolJson(text: string): string {
   const found = extractToolJson(text);
   if (!found) return text;
   return (text.slice(0, found.start) + text.slice(found.end)).trim();
@@ -162,16 +162,13 @@ export function stripToolJson(text) {
  * shape descriptions. The example uses a function (`send_email`) that is
  * deliberately NOT one of the declared tools, so there is no example to
  * copy verbatim.
- * @param {Array} tools
- * @param {string|object} [toolChoice]
- * @returns {string}
  */
-export function toolsPreamble(tools, toolChoice) {
+export function toolsPreamble(tools: Tool[], toolChoice?: ToolChoice): string {
   const specs = tools
     .filter((t) => t.type === "function")
     .map((t) => JSON.stringify(t.function))
     .join("\n");
-  const forced = typeof toolChoice === "object" ? toolChoice?.function?.name : null;
+  const forced = (typeof toolChoice === "object" && toolChoice) ? toolChoice.function?.name : null;
   const obligation = forced
     ? `You MUST call the function "${forced}" — no other function, and a plain-text answer is not acceptable.`
     : toolChoice === "required"
@@ -218,17 +215,21 @@ export function toolsPreamble(tools, toolChoice) {
  *  - a candidate that never closes flushes verbatim at finish() — broken
  *    emulation is degraded but never silently lost.
  *
- * @returns {{push(chunk: string): string[], finish(): string[]}}
- *   push returns content pieces safe to emit now; finish flushes any
- *   remainder once generation ends.
  */
-export function createStreamGuard() {
+export interface StreamGuard {
+  /** Push a generated chunk; returns content pieces safe to emit now. */
+  push(chunk: string): string[];
+  /** Flush any remainder once generation ends. */
+  finish(): string[];
+}
+
+export function createStreamGuard(): StreamGuard {
   /**
    * Partial-match status of the tool signature AFTER an opening brace:
    * optional whitespace, the exact key `"tool_call"`/`"tool_calls"`,
    * optional whitespace, colon. Returns "match" | "partial" | "diverged".
    */
-  function sigStatus(s) {
+  function sigStatus(s: string): "match" | "partial" | "diverged" {
     let i = 0;
     const n = s.length;
     const ws = () => { while (i < n && /\s/.test(s[i])) i++; };
@@ -254,11 +255,11 @@ export function createStreamGuard() {
   }
 
   let buf = "";
-  let state = "scan";
+  let state: "scan" | "hold" = "scan";
   return {
-    push(chunk) {
+    push(chunk: string): string[] {
       buf += chunk;
-      const out = [];
+      const out: string[] = [];
       // Process the buffer as far as decidable; whatever can't be judged
       // yet (partial signature, unclosed candidate) stays buffered.
       for (;;) {
@@ -293,7 +294,7 @@ export function createStreamGuard() {
       }
       return out.filter((p) => p.length);
     },
-    finish() {
+    finish(): string[] {
       // Incomplete leftovers are never complete tool JSON (that would have
       // been dropped already), so everything remaining is real content.
       if (!buf) return [];

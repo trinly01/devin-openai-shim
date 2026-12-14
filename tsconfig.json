@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    // Runtime is Node 24 native type stripping — types exist only for
+    // compile-time checking and editor intelligence, never emitted.
+    "noEmit": true,
+    "erasableSyntaxOnly": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "module": "nodenext",
+    "target": "esnext",
+    "strict": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "types": ["node"],
+    "lib": ["esnext"]
+  },
+  "include": ["server.ts", "lib/**/*.ts", "routes/**/*.ts", "test/**/*.ts", "test-e2e.ts"]
+}

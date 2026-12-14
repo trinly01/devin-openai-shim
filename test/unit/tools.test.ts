@@ -4,7 +4,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createStreamGuard, extractToolJson, parseToolCalls, stripToolJson, toolsPreamble } from "../../lib/tools.js";
+import { createStreamGuard, extractToolJson, parseToolCalls as parseTC, stripToolJson, toolsPreamble } from "../../lib/tools.ts";
+
+// Test fixture convenience: every parse call in these tests expects a result.
+const parseToolCalls = (text: string, tools?: Parameters<typeof parseTC>[1]) => parseTC(text, tools)!;
 
 const TOOLS = [
   { type: "function", function: { name: "get_weather", parameters: { type: "object", properties: { city: { type: "string" } } } } },
@@ -129,7 +132,7 @@ test("preamble: forced choice names the function", () => {
 // --- createStreamGuard -----------------------------------------------------
 
 /** Run chunks through a guard, return everything it emitted. */
-function drain(chunks) {
+function drain(chunks: string[]) {
   const g = createStreamGuard();
   const out = [];
   for (const c of chunks) out.push(...g.push(c));

@@ -14,9 +14,9 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
-import { AUTO_LOGIN } from "./config.js";
+import { AUTO_LOGIN } from "./config.ts";
 
-function findOnPath(exe) {
+function findOnPath(exe: string): string | null {
   const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat"] : [""];
   for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
     if (!dir) continue;
@@ -31,7 +31,7 @@ function findOnPath(exe) {
   return null;
 }
 
-function resolveDevinBin() {
+function resolveDevinBin(): string | null {
   const override = process.env.DEVIN_BIN?.trim();
   if (override) {
     // Explicit path: must exist. Bare name: resolve against PATH.
@@ -49,14 +49,15 @@ function resolveDevinBin() {
   return findOnPath("devin");
 }
 
-export const DEVIN_BIN = resolveDevinBin();
-if (!DEVIN_BIN) {
+const resolvedBin = resolveDevinBin();
+if (!resolvedBin) {
   console.error(
     "[devin-shim] FATAL: Devin CLI not found. Install Devin Desktop or the " +
       "standalone CLI, run `devin auth login`, or set DEVIN_BIN in .env to the binary path.",
   );
   process.exit(1);
 }
+export const DEVIN_BIN: string = resolvedBin;
 // Windows cannot spawn .cmd/.bat shims without a shell — only applies if PATH
 // resolution landed on a wrapper rather than devin.exe itself.
 export const DEVIN_NEEDS_SHELL =
@@ -69,7 +70,7 @@ export const CHILD_ENV = Object.fromEntries(
 );
 
 /** Spawn the CLI with the standard child environment. */
-export function spawnDevin(args, opts = {}) {
+export function spawnDevin(args: string[], opts: import("node:child_process").SpawnOptions = {}) {
   return spawn(DEVIN_BIN, args, {
     windowsHide: true,
     env: CHILD_ENV,
@@ -86,8 +87,8 @@ export function spawnDevin(args, opts = {}) {
 // Debounced so a burst of failing requests opens a single window.
 // ---------------------------------------------------------------------------
 
-export const isAuthError = (e) =>
-  /not logged in|auth(entication)? (required|failed|error)|\bunauthorized\b/i.test(e?.message ?? String(e));
+export const isAuthError = (e: unknown): boolean =>
+  /not logged in|auth(entication)? (required|failed|error)|\bunauthorized\b/i.test((e as Error)?.message ?? String(e));
 
 const AUTH_LOGIN_DEBOUNCE_MS = 60_000;
 let lastLoginLaunch = 0;
@@ -112,7 +113,7 @@ export function triggerAuthLogin() {
 }
 
 /** Annotate the surfaced error and kick the login window when appropriate. */
-export function authRemedy(e) {
+export function authRemedy(e: Error): string {
   return triggerAuthLogin()
     ? `${e.message} — login window launched; complete it, then retry`
     : e.message;

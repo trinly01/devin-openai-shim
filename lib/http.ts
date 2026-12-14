@@ -1,4 +1,4 @@
-// lib/http.js — HTTP-layer helpers shared across routes: OpenAI error shape,
+// lib/http.ts — HTTP-layer helpers shared across routes: OpenAI error shape,
 // CORS headers, SSE socket ownership, the Cloudflare header flush, and
 // client-disconnect cancellation wiring. Nothing here knows about models,
 // sessions, or the CLI.
@@ -14,14 +14,25 @@ export const CORS_HEADERS = {
   "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
 };
 
-export const openaiErrorBody = (message, type = "invalid_request_error") =>
+export interface OpenAiErrorBody {
+  error: { message: string; type: string; param: null; code: null };
+}
+
+export const openaiErrorBody = (message: string, type = "invalid_request_error"): OpenAiErrorBody =>
   ({ error: { message, type, param: null, code: null } });
 
-export const openaiError = (reply, status, message, type = "invalid_request_error") =>
+// Fastify reply/request types are deliberately loose here — routes use the
+// raw socket API half the time, and over-typing the boundary buys nothing.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type ReplyLike = any;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type ReqLike = any;
+
+export const openaiError = (reply: ReplyLike, status: number, message: string, type = "invalid_request_error") =>
   reply.code(status).send(openaiErrorBody(message, type));
 
 /** 501 handler factory for endpoints the backend can't honestly serve. */
-export const unsupported = (name) => async (_req, reply) =>
+export const unsupported = (name: string) => async (_req: ReqLike, reply: ReplyLike) =>
   openaiError(reply, 501, `${name} is not supported by this shim (backed by Devin CLI)`, "unsupported_endpoint");
 
 /**
@@ -31,7 +42,7 @@ export const unsupported = (name) => async (_req, reply) =>
  * agent finishes. Returns a cancel fn — call it when the response ends.
  * Errors after the flush degrade to HTTP 200 + error JSON body.
  */
-export function cfFlush(rawRes, ms = 90_000) {
+export function cfFlush(rawRes: import("node:http").ServerResponse, ms = 90_000): () => void {
   const t = setTimeout(() => {
     if (!rawRes.headersSent) {
       rawRes.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...CORS_HEADERS });
@@ -47,7 +58,7 @@ export function cfFlush(rawRes, ms = 90_000) {
  * don't run for hijacked replies, so the CORS headers are written inline.
  * Returns the raw response object to write chunks to.
  */
-export function sseBegin(reply) {
+export function sseBegin(reply: ReplyLike): import("node:http").ServerResponse {
   reply.hijack();
   const res = reply.raw;
   res.writeHead(200, {
@@ -67,7 +78,7 @@ export function sseBegin(reply) {
  * state.inFlight must be cleared by the route when generation finishes
  * normally — otherwise the cancel fires on ordinary connection close.
  */
-export function armDisconnectCancel(req, ctrl, state) {
+export function armDisconnectCancel(req: ReqLike, ctrl: { cancel?: (() => void) | null }, state: { inFlight: boolean }): void {
   req.raw.on("close", () => {
     if (state.inFlight) ctrl.cancel?.();
   });

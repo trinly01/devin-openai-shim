@@ -3,19 +3,38 @@
 // self-contained; a 5-minute cache with stale-on-error fallback keeps the
 // hot path off the subprocess.
 
-import { spawnDevin, authRemedy, isAuthError } from "./cli.js";
-import { DEVIN_MODEL, REPO_ROOT } from "./config.js";
+import { spawnDevin, authRemedy, isAuthError } from "./cli.ts";
+import { DEVIN_MODEL, REPO_ROOT } from "./config.ts";
 
 const CATALOG_TTL_MS = 5 * 60 * 1000;
-let catalogCache = null; // { at, data, stale }
 
-function runModelsList() {
+export interface CatalogVariant {
+  model_uid?: string;
+  [key: string]: unknown;
+}
+export interface CatalogFamily {
+  variants?: CatalogVariant[];
+  [key: string]: unknown;
+}
+export interface CatalogData {
+  families?: CatalogFamily[];
+  [key: string]: unknown;
+}
+export interface CatalogCache {
+  at: number;
+  data: CatalogData;
+  stale: boolean;
+}
+
+let catalogCache: CatalogCache | null = null;
+
+function runModelsList(): Promise<CatalogData> {
   return new Promise((resolve, reject) => {
     const child = spawnDevin(["models", "list", "--format", "json"], { cwd: REPO_ROOT });
     let out = "", err = "";
     const timer = setTimeout(() => { child.kill(); reject(new Error("models list timed out")); }, 30_000);
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", (d) => (err += d));
+    child.stdout!.on("data", (d: Buffer) => (out += d));
+    child.stderr!.on("data", (d: Buffer) => (err += d));
     child.on("error", (e) => { clearTimeout(timer); reject(e); });
     child.on("close", (code) => {
       clearTimeout(timer);
@@ -33,7 +52,7 @@ function runModelsList() {
  * snapshot is served flagged `stale`; with no snapshot at all the error
  * propagates (callers degrade to default-model-only behavior).
  */
-export async function getCatalog() {
+export async function getCatalog(): Promise<CatalogCache> {
   if (catalogCache && Date.now() - catalogCache.at <= CATALOG_TTL_MS) return catalogCache;
   try {
     catalogCache = { at: Date.now(), data: await runModelsList(), stale: false };
@@ -49,10 +68,8 @@ export async function getCatalog() {
  * is accepted; unknown ids are a 404. When the catalog itself is unreachable
  * only DEVIN_MODEL is servable — it's the one model whose existence doesn't
  * depend on a successful models list.
- * @param {string} [requested]
- * @returns {Promise<{model: string}|{error: string}>}
  */
-export async function resolveModel(requested) {
+export async function resolveModel(requested?: string): Promise<{ model: string; error?: undefined } | { error: string; model?: undefined }> {
   if (!requested || requested === DEVIN_MODEL) return { model: requested || DEVIN_MODEL };
   try {
     const { data } = await getCatalog();

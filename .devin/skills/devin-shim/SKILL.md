@@ -1,6 +1,6 @@
 ---
 name: devin-shim
-description: Run, test, and modify the OpenAI-compatible API shim over the Devin CLI. Use when working on server.js, the permission config, or endpoint behavior.
+description: Run, test, and modify the OpenAI-compatible API shim over the Devin CLI. Use when working on server.ts, the permission config, or endpoint behavior.
 ---
 
 # devin-openai-shim
@@ -35,18 +35,23 @@ need exec).
 
 ## Repo structure (read this before editing)
 
-The codebase is modular since v0.4 — `server.js` is ONLY the thin entry
+The codebase is modular since v0.4 — `server.ts` is ONLY the thin entry
 (~170 lines: fastify instance, auth/CORS/access hooks, route registration).
 **`AGENTS.md` is the authoritative repo map** — architecture, invariants,
 and gotchas live there. Quick orientation:
 
-- Behavior changes to generation/session logic → `lib/generate.js`, `lib/acp.js`, `lib/sessions.js`
-- Tool-calling emulation (the primary client workload) → `lib/tools.js` (PURE — unit-test it)
-- Model decomposition/thought levels → `lib/models.js` (PURE)
-- Endpoint behavior → `routes/<family>.js` (thin adapters only)
-- Tests: `npm test` = fast tier (unit + integration against `test/fake-cli.mjs`,
-  zero tokens, seconds); `npm run test:e2e` = live tier. Always run the fast
-  tier before and after editing; run e2e for anything touching the wire.
+- Behavior changes to generation/session logic → `lib/generate.ts`, `lib/acp.ts`, `lib/sessions.ts`
+- Tool-calling emulation (the primary client workload) → `lib/tools.ts` (PURE — unit-test it)
+- Model decomposition/thought levels → `lib/models.ts` (PURE)
+- Endpoint behavior → `routes/<family>.ts` (thin adapters only)
+- Language: TypeScript on Node 24+ native type stripping — no build step.
+  `tsconfig.json` uses `erasableSyntaxOnly` (no enums/param properties).
+  Strict core, permissive wire boundaries (`type Rec = any` at OpenAI
+  passthrough edges — deliberate, don't "fix" it).
+- Tests: `npm test` = fast tier (unit + integration against `test/fake-cli.ts`,
+  zero tokens, seconds) + `tsc --noEmit`; `npm run test:e2e` = live tier.
+  Always run the fast tier before and after editing; run e2e for anything
+  touching the wire.
 
 ## How it works
 
@@ -105,7 +110,7 @@ and gotchas live there. Quick orientation:
   clients execute calls themselves, so the agent's own tools would only cause
   narration and failed attempts. Session key includes the mode — a
   conversation mixing tool and no-tool requests gets two parallel sessions.
-- Tool emulation contract (`lib/tools.js` — the primary client workload):
+- Tool emulation contract (`lib/tools.ts` — the primary client workload):
   tools are prompt-injected with a few-shot example; the model replies
   `{"tool_call":{...}}` (single) or `{"tool_calls":[...]}` (parallel — both
   parse into index-corrected OpenAI `tool_calls`). `generateOne` sends ONE
@@ -121,7 +126,7 @@ and gotchas live there. Quick orientation:
   (never silently lose content). First-attempt compliance is high by
   design: zero retries across the full e2e suite.
 
-- **Multi-round tool loops depend on delta forwarding** (`lib/convert.js`
+- **Multi-round tool loops depend on delta forwarding** (`lib/convert.ts`
   `deltaMessages`): sessions with history forward everything AFTER the last
   assistant message — tool results and new user input. Forwarding only the
   last user message silently drops tool results and the model re-calls
@@ -188,7 +193,7 @@ this** — Desktop and CLI keep separate credential stores. If
 
 ## Platform notes
 
-- **Windows**: `server.js` auto-detects the CLI at startup — first the
+- **Windows**: `server.ts` auto-detects the CLI at startup — first the
   Devin Desktop bundle resolved via `%LOCALAPPDATA%` (per-user, so it works
   under any profile), then `devin` on PATH. Credentials at
   `%APPDATA%\devin\credentials.toml`; user config at
@@ -199,7 +204,7 @@ this** — Desktop and CLI keep separate credential stores. If
 - On both: `DEVIN_BIN` env overrides everything (absolute path or bare
   command name). **The shim exits at startup if no CLI is found** — a
   missing binary never reaches request time as `spawn … ENOENT`.
-- Node 18+ on both. Everything else is platform-neutral.
+- **Node 24+** on both (native type stripping runs the `.ts` sources directly — no build step). Everything else is platform-neutral.
 
 ## Extended surface (emulated where honest, 501 where not)
 
@@ -306,7 +311,7 @@ Canonical topics and where they live in those docs:
 - `devin auth status` must show logged in before endpoints will respond.
 - **`ACP_BACKEND` env var:** when set (always true inside Devin Desktop
   sessions/terminals), the CLI ignores `credentials.toml` and every command —
-  including `auth status` — reports "Not logged in". `server.js` strips it from
+  including `auth status` — reports "Not logged in". `server.ts` strips it from
   spawned children (`CHILD_ENV`); strip it too when checking auth from a
   Desktop shell: `env -u ACP_BACKEND devin auth status`.
 - **Never call `authenticate` proactively.** `initialize` may advertise
@@ -352,7 +357,7 @@ Canonical topics and where they live in those docs:
   auto-approved or denied may hang until `DEVIN_TIMEOUT_MS`. Keep the deny
   list complete.
 - Verify the model ID with `devin models list --format json`.
-- Restarting: killing the npm shell leaves `node server.js` alive holding
+- Restarting: killing the npm shell leaves `node server.ts` alive holding
   port 8787 (`EADDRINUSE` on next start). Kill it by PID:
   `netstat -ano | findstr :8787` → `taskkill /PID <pid> /F`.
 - **Cloudflare error 1033 / stale tunnel route:** a hostname CNAME'd to a

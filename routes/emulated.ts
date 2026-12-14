@@ -4,12 +4,17 @@
 // real, the mechanism is documented.
 
 import path from "node:path";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import fs from "node:fs";
 import crypto from "node:crypto";
-import { generateOne } from "../lib/generate.js";
-import { generateImage } from "../lib/images.js";
-import { CORS_HEADERS, cfFlush, openaiError } from "../lib/http.js";
-import { HOST, IMAGES_DIR, PORT } from "../lib/config.js";
+import { generateOne } from "../lib/generate.ts";
+import { generateImage } from "../lib/images.ts";
+import { CORS_HEADERS, cfFlush, openaiError } from "../lib/http.ts";
+import { HOST, IMAGES_DIR, PORT } from "../lib/config.ts";
+
+// Wire-boundary resources are dynamic shapes — permissive by design.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Rec = any;
 
 const MOD_CATEGORIES = [
   "sexual", "hate", "harassment", "self-harm", "sexual/minors",
@@ -17,11 +22,11 @@ const MOD_CATEGORIES = [
   "self-harm/instructions", "harassment/threatening", "violence",
 ];
 
-export default function emulatedRoutes(app) {
+export default function emulatedRoutes(app: FastifyInstance) {
   // Moderations — LLM-emulated classifier, full omni category set.
-  app.post("/v1/moderations", async (req, reply) => {
-    const inputs = Array.isArray(req.body?.input) ? req.body.input : [req.body?.input ?? ""];
-    const results = [];
+  app.post("/v1/moderations", async (req: FastifyRequest, reply: FastifyReply) => {
+    const inputs = Array.isArray((req.body as Rec)?.input) ? (req.body as Rec).input : [(req.body as Rec)?.input ?? ""];
+    const results: Rec[] = [];
     try {
       for (const input of inputs) {
         const { text } = await generateOne({
@@ -40,7 +45,7 @@ export default function emulatedRoutes(app) {
         });
       }
       const done = cfFlush(reply.raw);
-      const payload = { id: `modr-${crypto.randomBytes(12).toString("hex")}`, model: req.body?.model ?? "omni-moderation-emulated", results };
+      const payload = { id: `modr-${crypto.randomBytes(12).toString("hex")}`, model: (req.body as Rec)?.model ?? "omni-moderation-emulated", results };
       if (!reply.raw.headersSent) {
         reply.send(payload);
       } else {
@@ -49,20 +54,20 @@ export default function emulatedRoutes(app) {
       done();
       return;
     } catch (e) {
-      if (reply.raw.headersSent) return reply.raw.end(JSON.stringify({ error: { message: `moderation failed: ${e.message}`, type: "upstream_error", param: null, code: null } }));
-      return openaiError(reply, 502, `moderation failed: ${e.message}`, "upstream_error");
+      if (reply.raw.headersSent) return reply.raw.end(JSON.stringify({ error: { message: `moderation failed: ${(e as Error).message}`, type: "upstream_error", param: null, code: null } }));
+      return openaiError(reply, 502, `moderation failed: ${(e as Error).message}`, "upstream_error");
     }
   });
 
   // Images — emulated: the model writes SVG. b64_json always available;
   // "url" response_format serves the SVG from this shim (localhost only).
-  app.post("/v1/images/generations", async (req, reply) => {
-    const { prompt, n: reqN = 1, size, quality, style, background, response_format } = req.body ?? {};
+  app.post("/v1/images/generations", async (req: FastifyRequest, reply: FastifyReply) => {
+    const { prompt, n: reqN = 1, size, quality, style, background, response_format } = (req.body ?? {}) as Rec;
     if (!prompt) return openaiError(reply, 400, "prompt is required");
     const n = Math.min(Math.max(reqN, 1), 4);
     const fullPrompt = [prompt, size && `size ${size}`, quality && `quality ${quality}`, style && `style ${style}`, background && `background ${background}`].filter(Boolean).join("; ");
     try {
-      const data = [];
+      const data: Rec[] = [];
       for (let i = 0; i < n; i++) {
         const svg = await generateImage(fullPrompt);
         if (response_format === "url") {
@@ -80,13 +85,13 @@ export default function emulatedRoutes(app) {
       done();
       return;
     } catch (e) {
-      if (reply.raw.headersSent) return reply.raw.end(JSON.stringify({ error: { message: `image generation failed: ${e.message}`, type: "upstream_error", param: null, code: null } }));
-      return openaiError(reply, 502, `image generation failed: ${e.message}`, "upstream_error");
+      if (reply.raw.headersSent) return reply.raw.end(JSON.stringify({ error: { message: `image generation failed: ${(e as Error).message}`, type: "upstream_error", param: null, code: null } }));
+      return openaiError(reply, 502, `image generation failed: ${(e as Error).message}`, "upstream_error");
     }
   });
   // Unguessable IDs and read-only content — intentionally unauthenticated.
-  app.get("/v1/images/serve/:id", async (req, reply) => {
-    const fp = path.join(IMAGES_DIR, `${req.params.id}.svg`);
+  app.get("/v1/images/serve/:id", async (req: FastifyRequest, reply: FastifyReply) => {
+    const fp = path.join(IMAGES_DIR, `${(req.params as Rec).id}.svg`);
     if (!fs.existsSync(fp)) return openaiError(reply, 404, "image not found");
     reply.hijack();
     const res = reply.raw;

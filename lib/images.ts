@@ -3,15 +3,13 @@
 // image_generation built-in tool.
 
 import crypto from "node:crypto";
-import { generateOne } from "./generate.js";
+import { generateOne } from "./generate.ts";
 
 /**
  * Generate one SVG image from a text prompt. Throws when the model doesn't
  * produce SVG — callers treat that as an upstream failure.
- * @param {string} promptText
- * @returns {Promise<string>} svg markup
  */
-export async function generateImage(promptText) {
+export async function generateImage(promptText: string): Promise<string> {
   const { text } = await generateOne({
     messages: [{ role: "user", content: `You are an SVG artist. Produce an SVG image for this request, replying with ONLY the SVG markup (no prose, no fences):\n${promptText}` }],
   }, undefined, `img:${crypto.randomUUID()}`);

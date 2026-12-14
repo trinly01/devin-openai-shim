@@ -31,7 +31,7 @@ try {
   fs.mkdirSync(path.join(REPO_ROOT, ".data"), { recursive: true });
   fs.copyFileSync(PROFILE_SRC, READONLY_CONFIG);
 } catch (e) {
-  console.error(`[devin-shim] FATAL: cannot stage permission profile ${PROFILE_SRC}: ${e.message}`);
+  console.error(`[devin-shim] FATAL: cannot stage permission profile ${PROFILE_SRC}: ${(e as Error).message}`);
   process.exit(1);
 }
 
@@ -43,7 +43,7 @@ export const HOST = process.env.HOST ?? "127.0.0.1";
 // "name:key" (name becomes the access-log identity) or a bare "key" (identity
 // = first 6 chars). Alternatively, one key per env line via
 // SHIM_API_KEY_<NAME>=<secret>. Both forms combine. Keys are never logged.
-export const API_KEYS = new Map(); // secret -> label
+export const API_KEYS = new Map<string, string>(); // secret -> label
 for (const e of (process.env.SHIM_API_KEY ?? "").split(",").map((s) => s.trim()).filter(Boolean)) {
   const i = e.indexOf(":");
   if (i > 0) API_KEYS.set(e.slice(i + 1), e.slice(0, i));
@@ -51,7 +51,7 @@ for (const e of (process.env.SHIM_API_KEY ?? "").split(",").map((s) => s.trim())
 }
 for (const [k, v] of Object.entries(process.env)) {
   const m = /^SHIM_API_KEY_([A-Za-z0-9_-]+)$/.exec(k);
-  if (m && v.trim()) API_KEYS.set(v.trim(), m[1].toLowerCase());
+  if (m && v?.trim()) API_KEYS.set(v.trim(), m[1].toLowerCase());
 }
 
 export const TIMEOUT_MS = Number(process.env.DEVIN_TIMEOUT_MS ?? 8 * 60 * 1000);

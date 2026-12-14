@@ -23,59 +23,68 @@ dedicated `--model` processes. Sessions persist to `.data/sessions.json` and
 reattach after restarts via `session/load` (the CLI keeps them in its own
 daemon-backed store). The primary workload is **client-side tool calling**
 (OpenClaw/Directus declare function tools and execute them themselves) —
-the emulation contract lives in `lib/tools.js`.
+the emulation contract lives in `lib/tools.ts`.
 
 ## Layout
 
 ```
-server.js            thin entry: fastify instance, CORS/auth/access hooks, route registration
+server.ts            thin entry: fastify instance, CORS/auth/access hooks, route registration
 lib/
-  config.js          all env parsing + permission-profile staging (imports exit on fatal misconfig)
-  cli.js             binary resolution, spawn helper, CHILD_ENV, auth recovery
-  models.js          PURE — thought levels, effort mapping, uid decomposition
-  tools.js           PURE — tool preamble, multi-call parse/validate, stream redactor
-  convert.js         PURE — transcript flattening, post-hoc, usage mapping
-  catalog.js         `devin models list` fetch/cache, request-model validation
-  blocks.js          OpenAI content parts → ACP blocks (image fetch is the only I/O)
-  acp.js             AcpClient: JSON-RPC protocol, process pool, session config
-  sessions.js        convKey → session map, disk persistence, TTL eviction
-  print.js           print transport (devin -p per request, stdin-piped)
-  generate.js        generation layer: acpChat, generateOne, corrective retry, choice assembly
-  responses.js       Responses-API normalization/assembly + respStore
-  images.js          emulated image pipeline (model writes SVG)
-  http.js            OpenAI error shape, CORS, SSE/cfFlush/disconnect helpers
+  config.ts          all env parsing + permission-profile staging (imports exit on fatal misconfig)
+  cli.ts             binary resolution, spawn helper, CHILD_ENV, auth recovery
+  models.ts          PURE — thought levels, effort mapping, uid decomposition
+  tools.ts           PURE — tool preamble, multi-call parse/validate, stream redactor
+  convert.ts         PURE — transcript flattening, post-hoc, usage mapping
+  catalog.ts         `devin models list` fetch/cache, request-model validation
+  blocks.ts          OpenAI content parts → ACP blocks (image fetch is the only I/O)
+  acp.ts             AcpClient: JSON-RPC protocol, process pool, session config
+  sessions.ts        convKey → session map, disk persistence, TTL eviction
+  print.ts           print transport (devin -p per request, stdin-piped)
+  generate.ts        generation layer: acpChat, generateOne, corrective retry, choice assembly
+  responses.ts       Responses-API normalization/assembly + respStore
+  images.ts          emulated image pipeline (model writes SVG)
+  http.ts            OpenAI error shape, CORS, SSE/cfFlush/disconnect helpers
 routes/              thin Fastify adapters — validation + SSE plumbing only
-  chat.js            POST /v1/chat/completions (the money route)
-  responses.js       Responses API: sync/stream/background + retrieval
-  catalog.js         models, catalog (public), access, health
-  files.js           files + batches (share the files index)
-  emulated.js        moderations + images
-  assistants.js      assistants/threads/runs/conversations
-  misc.js            embeddings proxy + explicit 501s
+  chat.ts            POST /v1/chat/completions (the money route)
+  responses.ts       Responses API: sync/stream/background + retrieval
+  catalog.ts         models, catalog (public), access, health
+  files.ts           files + batches (share the files index)
+  emulated.ts        moderations + images
+  assistants.ts      assistants/threads/runs/conversations
+  misc.ts            embeddings proxy + explicit 501s
 test/
   unit/              node:test, pure logic — milliseconds, no CLI needed
-  integration.test.js ACP layer against fake-cli — deterministic failure modes
-  fake-cli.mjs       newline-JSON-RPC playback server (the protocol's executable docs)
-  e2e.mjs→../test-e2e.mjs  live smoke suite, free-tier models only
+  integration.test.ts ACP layer against fake-cli — deterministic failure modes
+  fake-cli.ts       newline-JSON-RPC playback server (the protocol's executable docs)
+  e2e.ts→../test-e2e.ts  live smoke suite, free-tier models only
 ```
 
 ## Invariants — do not regress
 
-1. **Purity**: `lib/models.js`, `lib/tools.js`, `lib/convert.js` have zero
+0. **TypeScript, no build step**: sources run on Node 24+ native type
+   stripping (`--experimental-strip-types` is default-on). `tsconfig.json`
+   sets `erasableSyntaxOnly` — no enums, no parameter properties, no
+   namespaces. `npm test` typechecks after running; keep `tsc --noEmit`
+   clean. Typing philosophy: core/pure modules are strictly typed; OpenAI
+   wire boundaries (routes, emulation stores, e2e assertions) use
+   `type Rec = any` deliberately — those payloads are dynamic passthrough
+   wire resources, not stable domain models, and pretending otherwise
+   produces types that lie.
+1. **Purity**: `lib/models.ts`, `lib/tools.ts`, `lib/convert.ts` have zero
    I/O and import nothing from the shim. That's what makes them testable in
    milliseconds. Keep them pure.
-2. **Spawning**: only `lib/acp.js` and `lib/print.js` spawn processes.
+2. **Spawning**: only `lib/acp.ts` and `lib/print.ts` spawn processes.
    Only `routes/` touches HTTP. Routes never import each other.
 3. **Security**: the machine stays read-only. `devin-safe.json` denies
    `exec`/`edit`/`Write(**)` and the ACP layer refuses every agent→client
-   request. `test/unit/security.test.js` asserts this — if you change the
+   request. `test/unit/security.test.ts` asserts this — if you change the
    profiles intentionally, change the test intentionally.
 4. **ACP protocol** (verified v3000.17.16): never `session/new` before
    `initialize` resolves; never proactively `authenticate` (headless browser
    flow hangs); `session/cancel` is a notification, not a request; `--config`
    is a global flag preceding the subcommand; `ACP_BACKEND` must be stripped
    from child env.
-5. **Tool emulation contract** (`lib/tools.js`): never throws; hallucinated
+5. **Tool emulation contract** (`lib/tools.ts`): never throws; hallucinated
    names pass through but flag `malformed`; the stream redactor drops only
    COMPLETE well-formed emulation JSON (wherever it appears) and never
    loses or alters other content.
@@ -85,13 +94,13 @@ test/
 ## Hard-won gotchas
 
 - Fastify rejects empty-body DELETE/GET with `Content-Type: application/json`
-  (400) — the lenient parser override in server.js exists for this. Don't remove it.
+  (400) — the lenient parser override in server.ts exists for this. Don't remove it.
 - Hijacked (SSE/file) responses bypass ALL fastify hooks — CORS headers are
-  written inline in lib/http.js. Hooks are not a reliable place for anything
+  written inline in lib/http.ts. Hooks are not a reliable place for anything
   those responses need.
 - The CLI writes state back into `--config` files — the shim hands it a
   disposable copy staged under `.data/`, never the repo's pristine profiles.
 - `session/set_config_option` order matters: model first (thought/speed
   options are model-dependent), then thought, speed, mode.
 - `/v1/catalog` is intentionally public but shows free tiers only without a key.
-- `test-image.mjs` referenced in older notes does not exist — stale IDE tab.
+- `test-image.ts` referenced in older notes does not exist — stale IDE tab.
