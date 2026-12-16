@@ -414,3 +414,22 @@ but priming messages (privacy/tools contracts) must only inject into
 fresh-session transcripts or they hijack reference resolution (the
 "summarize it" incident — see AGENTS.md gotchas).
 
+## After a Devin Desktop/CLI update
+
+The CLI auto-updates with Devin Desktop and its changelog lags the binary.
+The shim pins behavior, not versions — so re-verify behavior (30 min, mostly
+automated). Verified invariants matrix, in order of breakage risk:
+
+1. `node test-e2e.ts` with the server up — 51/51 covers protocol, sessions,
+   streaming, tools, catalog shape.
+2. Egress proxy transit: fetch an arbitrary RFC1918 address through chat
+   (`http://192.168.1.99:8080/x`) — `[netproxy] BLOCKED` in the log proves
+   the new CLI still honors proxy env vars. THIS is the silent-degradation
+   risk: if upstream ever stops honoring them, enforcement degrades to the
+   partial permission rules with no error.
+3. Canary read through chat — must stay blocked (permission enforcement).
+4. `devin acp --help` — `--agent-type` values and `--model` semantics.
+5. `devin models list --format json` — families/variants key shape.
+
+Re-verified clean on v3000.17.21 (2026-12-16): all five, zero drift.
+

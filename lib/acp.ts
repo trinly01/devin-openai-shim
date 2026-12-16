@@ -11,7 +11,7 @@
 // itself uses (lib/models.js); anything that doesn't decompose cleanly
 // (fusion combos…) gets a dedicated `--model` process.
 //
-// Protocol invariants (verified on v3000.17.16 — do not regress):
+// Protocol invariants (verified on v3000.17.16, re-verified v3000.17.21 — do not regress):
 //  - NEVER send session/new before initialize resolves (-32600).
 //  - NEVER proactively call `authenticate` — initialize advertises browser
 //    PKCE methods even when stored credentials satisfy auth, and a headless
